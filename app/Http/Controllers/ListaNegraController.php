@@ -6,9 +6,10 @@ use App\Models\Clientes\TbClientes;
 use App\Models\ListasBloqueadas\LogListaNegraCNSF;
 use App\Models\ListasBloqueadas\TbControlOficios;
 use App\Models\ListasBloqueadas\TbListasNegraCNSF;
+use App\Services\ListasNegras\AnalizadorListasNegras;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\DB; 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
@@ -513,15 +514,17 @@ class ListaNegraController extends Controller
                 ], 400);
             }
 
-            // 1. Obtener datos del cliente (sin leftJoin)
+            // 1. Obtener datos del cliente
             $cliente = TbClientes::select(
+                'IDCliente',
                 'RFC',
                 'CURP',
                 'Nombre',
                 'ApellidoPaterno',
                 'ApellidoMaterno',
+                'RazonSocial',
+                'IDTipoPersona',
                 'Activo',
-                'CoincideEnListasNegras',
                 'EsPPEActivo'
             )
                 ->where('IDCliente', $id)
@@ -534,85 +537,129 @@ class ListaNegraController extends Controller
                 ], 404);
             }
 
-            $nombreCompleto = trim("{$cliente->Nombre} {$cliente->ApellidoPaterno} {$cliente->ApellidoMaterno}");
+            $rfc = strtoupper(trim((string) $cliente->RFC));
 
-            $rfcGenericos = ['XAXX010101000'];
-            $rfcValido = ! empty($cliente->RFC) && ! in_array(strtoupper(trim($cliente->RFC)), $rfcGenericos);
-            $curpValido = ! empty($cliente->CURP);
-            $nombreValido = ! empty($nombreCompleto);
-
-            $rfcValido = ! empty($cliente->RFC) && ! in_array(strtoupper(trim($cliente->RFC)), $rfcGenericos);
-            $curpValido = ! empty($cliente->CURP);
-            $nombreValido = ! empty($nombreCompleto);
-
-            if ($rfcValido && $curpValido) {
-                $registros = TbListasNegraCNSF::where('RFC', 'LIKE', '%'.$cliente->RFC.'%')
-                    ->where('CURP', 'LIKE', '%'.$cliente->CURP.'%')
-                    ->get();
-            } elseif ($rfcValido && ! $curpValido) {
-                $registros = TbListasNegraCNSF::where('RFC', 'LIKE', '%'.$cliente->RFC.'%')
-                    ->get();
-            } elseif (! $rfcValido && $curpValido) {
-                $registros = TbListasNegraCNSF::where('CURP', 'LIKE', '%'.$cliente->CURP.'%')
-                    ->get();
-                $registros = TbListasNegraCNSF::where('RFC', 'LIKE', '%'.$cliente->RFC.'%')
-                    ->where('CURP', 'LIKE', '%'.$cliente->CURP.'%')
-                    ->get();
-            } elseif ($rfcValido && ! $curpValido) {
-                $registros = TbListasNegraCNSF::where('RFC', 'LIKE', '%'.$cliente->RFC.'%')
-                    ->get();
-            } elseif (! $rfcValido && $curpValido) {
-                $registros = TbListasNegraCNSF::where('CURP', 'LIKE', '%'.$cliente->CURP.'%')
-                    ->get();
-            } elseif ($nombreValido) {
-                $registros = TbListasNegraCNSF::whereRaw('LOWER(TRIM(Nombre)) = ?', [strtolower($nombreCompleto)])
-                    ->get();
-            } else {
-                return response()->json([
-                    'registrosEncontrados' => 0,
-                    'detalleListaBloqueadas' => [],
-                ], 200);
+            // El RFC genérico no identifica a una persona: se omite para evitar falsos positivos.
+            if ($rfc === 'XAXX010101000') {
+                $rfc = '';
             }
 
-            if ($registros->isEmpty()) {
-                return response()->json([
-                    'registrosEncontrados' => 0,
-                    'detalleListaBloqueadas' => [],
-                ], 200);
+            // Determinar tipo de persona (1 = física, 2 = moral) para la búsqueda por nombre.
+            $tipoPersona = (int) ($cliente->IDTipoPersona ?? 0);
+            if (! in_array($tipoPersona, [1, 2], true)) {
+                $tieneRazonSocial = trim((string) $cliente->RazonSocial) !== '';
+                $tieneNombre = trim((string) $cliente->Nombre) !== '';
+                $tipoPersona = $tieneRazonSocial && ! $tieneNombre ? 2 : 1;
             }
 
-            $registro = $registros->sortByDesc(function ($item) use ($nombreCompleto) {
-                $porcentaje = 0;
-                similar_text(
-                    strtolower(trim($nombreCompleto)),
-                    strtolower(trim($item->Nombre ?? '')),
-                    $porcentaje
-                );
+            // 2. Buscar coincidencias en las listas locales (UIF y CNSF)
+            $analisis = app(AnalizadorListasNegras::class)->analizar([
+                'IDTipoPersona' => $tipoPersona,
+                'RFC' => $rfc,
+                'CURP' => $cliente->CURP,
+                'nombre' => $cliente->Nombre,
+                'apellidoPaterno' => $cliente->ApellidoPaterno,
+                'apellidoMaterno' => $cliente->ApellidoMaterno,
+                'razonSocial' => $cliente->RazonSocial,
+            ]);
 
-                return $porcentaje;
-            })->first();
+            $esPPE = (bool) $cliente->EsPPEActivo;
 
-            $detalle = [
-                [
-                    'lista' => 'Listas Negra CNSF',
-                    'nombreDetectado' => $registro->Nombre ?? '',
-                    'IDListaOrigen' => $cliente->CoincideEnListasNegras,
-                    'cargo' => $cliente->Cargo ?? '',
-                    'PPEActivo' => (bool) $cliente->EsPPEActivo,
-                    'clienteAutorizado' => (bool) $cliente->Activo,
-                ],
-            ];
+            // 3. Construir el detalle con el formato que consume el SIT
+            $nombreCliente = $this->nombreClienteParaBusqueda($cliente, $tipoPersona);
+
+            $detalle = collect($analisis['detalleListaBloqueadas'] ?? [])
+                ->map(function (array $item) use ($cliente, $nombreCliente) {
+                    $fuente = $item['fuente'] ?? $item['lista'] ?? '';
+
+                    return [
+                        'lista' => $fuente === 'CNSF' ? 'Listas Negra CNSF' : 'Listas Negra UIF',
+                        'nombreDetectado' => $this->extraerAliasCoincidente(
+                            (string) ($item['nombreDetectado'] ?? ''),
+                            $nombreCliente
+                        ),
+                        'IDListaOrigen' => $item['IDListaOrigen'] ?? null,
+                        'cargo' => $item['cargo'] ?? '',
+                        'PPEActivo' => false,
+                        'clienteAutorizado' => (bool) $cliente->Activo,
+                    ];
+                })
+                ->values()
+                ->all();
 
             return response()->json([
                 'registrosEncontrados' => count($detalle),
+                'esPPE' => $esPPE,
+                'personaBloqueada' => ! empty($detalle),
                 'detalleListaBloqueadas' => $detalle,
             ], 200);
 
         } catch (\Exception $e) {
+            Log::error('Error al buscar en listas negras: '.$e->getMessage());
+
             return response()->json([
                 'success' => false,
                 'mensaje' => 'Error al buscar información: '.$e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * Nombre con el que se busca al cliente en las listas (física: nombre completo, moral: razón social).
+     */
+    private function nombreClienteParaBusqueda(TbClientes $cliente, int $tipoPersona): string
+    {
+        $razonSocial = trim((string) $cliente->RazonSocial);
+
+        if ($tipoPersona === 2) {
+            return $razonSocial;
+        }
+
+        $nombreCompleto = trim(implode(' ', array_filter([
+            $cliente->Nombre,
+            $cliente->ApellidoPaterno,
+            $cliente->ApellidoMaterno,
+        ], fn ($valor) => trim((string) $valor) !== '')));
+
+        return $nombreCompleto !== '' ? $nombreCompleto : $razonSocial;
+    }
+
+    /**
+     * Los registros de CNSF pueden contener varios alias separados por "|".
+     * Se devuelve únicamente el alias que más se parece al nombre del cliente.
+     */
+    private function extraerAliasCoincidente(string $nombreRegistro, string $nombreCliente): string
+    {
+        $nombreRegistro = trim($nombreRegistro);
+
+        if ($nombreRegistro === '' || ! str_contains($nombreRegistro, '|')) {
+            return $nombreRegistro;
+        }
+
+        $nombreCliente = trim($nombreCliente);
+
+        if ($nombreCliente === '') {
+            return $nombreRegistro;
+        }
+
+        $mejorAlias = $nombreRegistro;
+        $mejorPuntaje = -1;
+
+        foreach (explode('|', $nombreRegistro) as $alias) {
+            $alias = trim($alias);
+
+            if ($alias === '') {
+                continue;
+            }
+
+            similar_text(mb_strtoupper($nombreCliente), mb_strtoupper($alias), $porcentaje);
+
+            if ($porcentaje > $mejorPuntaje) {
+                $mejorPuntaje = $porcentaje;
+                $mejorAlias = $alias;
+            }
+        }
+
+        return $mejorAlias;
     }
 }

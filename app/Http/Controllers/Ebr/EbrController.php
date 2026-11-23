@@ -4,7 +4,10 @@ namespace App\Http\Controllers\Ebr;
 
 use App\Http\Controllers\Controller;
 use App\Models\Ebr\EbrEjercicio;
+use App\Models\Ebr\EbrTraza;
 use App\Services\Ebr\CalculadoraEbr;
+use App\Services\Ebr\ExportadorTraza;
+use App\Services\Ebr\ParametrosEbr;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -67,7 +70,10 @@ class EbrController extends Controller
             ])->withInput();
         }
 
-        $mitigantes = $this->mitigantesFijos();
+        $parametrosEbr = app(ParametrosEbr::class);
+        $version = $parametrosEbr->activo();
+        $parametros = $version->valores;
+        $mitigantes = $this->mitigantesConEfecto($parametros['mitigantes'] ?? [], $parametros['niveles_efectividad'] ?? null);
 
         $ejercicio = EbrEjercicio::create([
             'anio' => $data['anio'],
@@ -76,6 +82,8 @@ class EbrController extends Controller
             'fecha_fin' => $data['fecha_fin'],
             'estado' => 'borrador',
             'version_metodologia' => config('ebr.version_metodologia'),
+            'parametros_version_id' => $version->id,
+            'parametros' => $parametros,
             'mitigantes' => $mitigantes,
             'observaciones' => $data['observaciones'] ?? null,
             'importado_por' => $request->user()?->id,
@@ -93,7 +101,9 @@ class EbrController extends Controller
             ->load(['importadoPor:id,nombre', 'calculadoPor:id,nombre']);
         $polizasDistintas = $ejercicio->polizas()->where('excluida', false)->distinct()->count('no_poliza');
 
-        $config = config('ebr');
+        $parametrosEbr = app(ParametrosEbr::class);
+        $parametrosEjercicio = $ejercicio->parametros ?: $parametrosEbr->resolver($ejercicio);
+        $config = ParametrosEbr::fusionarConfig(config('ebr'), $parametrosEjercicio);
         $metodologia = [
             'version' => $config['version_metodologia'],
             'escala' => $config['escala'],
@@ -126,7 +136,15 @@ class EbrController extends Controller
                 'fecha_fin' => $ejercicio->fecha_fin?->format('Y-m-d'),
                 'estado' => $ejercicio->estado,
                 'version_metodologia' => $ejercicio->version_metodologia,
-                'mitigantes' => $ejercicio->mitigantes ?? config('ebr.mitigantes'),
+                'mitigantes' => $ejercicio->mitigantes ?? $parametrosEjercicio['mitigantes'] ?? config('ebr.mitigantes'),
+                'parametros' => $parametrosEjercicio,
+                'parametros_version' => $ejercicio->parametrosVersion ? [
+                    'id' => $ejercicio->parametrosVersion->id,
+                    'version' => $ejercicio->parametrosVersion->version,
+                    'nombre' => $ejercicio->parametrosVersion->nombre,
+                ] : null,
+                'hash_calculo' => $ejercicio->hash_calculo,
+                'requiere_recalculo' => (bool) $ejercicio->requiere_recalculo,
                 'resultados' => $ejercicio->resultados,
                 'totales' => $ejercicio->totales,
                 'comparativo' => $ejercicio->comparativo,
@@ -149,8 +167,20 @@ class EbrController extends Controller
                 'siniestros' => config('ebr.csv.siniestros'),
                 'alertas' => config('ebr.csv.alertas'),
             ],
-            'mitigantesDefault' => config('ebr.mitigantes'),
-            'nivelesEfectividad' => config('ebr.niveles_efectividad'),
+            'mitigantesDefault' => $parametrosEjercicio['mitigantes'] ?? config('ebr.mitigantes'),
+            'nivelesEfectividad' => $parametrosEjercicio['niveles_efectividad'] ?? config('ebr.niveles_efectividad'),
+            'parametrosDefault' => $parametrosEbr->desdeConfig(),
+            'trazas' => $ejercicio->trazas()
+                ->select('id', 'categoria', 'hash_calculo', 'created_at')
+                ->orderByDesc('id')
+                ->get()
+                ->unique('categoria')
+                ->map(fn (EbrTraza $traza) => [
+                    'categoria' => $traza->categoria,
+                    'hash_calculo' => $traza->hash_calculo,
+                    'created_at' => $traza->created_at?->format('Y-m-d H:i:s'),
+                ])
+                ->values(),
             'puedeEditar' => $this->puedeEditar(),
             'importacionReciente' => session('importacion_reciente'),
             'erroresImportacion' => session('errores_importacion', []),
@@ -187,7 +217,7 @@ class EbrController extends Controller
             'mitigantes' => ['required', 'array', 'size:'.$catalogo->count()],
             'mitigantes.*.id' => ['required', 'integer'],
             'mitigantes.*.scope' => ['nullable', 'string'],
-            'mitigantes.*.max' => ['nullable', 'numeric'],
+            'mitigantes.*.max' => ['required', 'numeric', 'between:0,1'],
             'mitigantes.*.nombre' => ['nullable', 'string'],
             'mitigantes.*.nivel' => ['required', 'in:Informal,Estandarizado,Monitoreado,Optimizado'],
         ]);
@@ -219,19 +249,60 @@ class EbrController extends Controller
             if (isset($recibido['nombre']) && $recibido['nombre'] !== $base['nombre']) {
                 return back()->withErrors(['mitigantes' => 'El nombre de los mitigantes está definido por la metodología y no puede modificarse.'])->withInput();
             }
-
-            if (isset($recibido['max']) && abs((float) $recibido['max'] - (float) $base['max']) > 0.000001) {
-                return back()->withErrors(['mitigantes' => 'El porcentaje máximo de los mitigantes está definido por la metodología y no puede modificarse.'])->withInput();
-            }
-
-            if ($recibido['nivel'] !== $base['nivel']) {
-                return back()->withErrors(['mitigantes' => 'El nivel de efectividad de los mitigantes está fijo en la metodología 2025.'])->withInput();
-            }
         }
 
-        $ejercicio->update(['mitigantes' => $this->mitigantesFijos()]);
+        $parametros = $ejercicio->parametros ?: app(ParametrosEbr::class)->resolver($ejercicio);
+        $actualizados = $this->mitigantesConEfecto($recibidos->all(), $parametros['niveles_efectividad'] ?? null);
+        $parametros['mitigantes'] = $actualizados;
 
-        return back()->with('toast', ['type' => 'success', 'message' => 'Los mitigantes de la metodología 2025 se mantienen fijos (20%, 10% y 35%).']);
+        $ejercicio->update([
+            'parametros' => $parametros,
+            'mitigantes' => $actualizados,
+            'requiere_recalculo' => $ejercicio->resultados !== null,
+        ]);
+
+        return back()->with('toast', [
+            'type' => 'success',
+            'message' => 'Mitigantes actualizados. Recalcula el ejercicio para aplicar los cambios.',
+        ]);
+    }
+
+    public function actualizarParametros(Request $request, EbrEjercicio $ejercicio)
+    {
+        $this->autorizarEdicion();
+        if ($ejercicio->estado === 'cerrado') {
+            return back()->with('toast', ['type' => 'error', 'message' => 'El ejercicio está cerrado. Reábrelo para modificar los parámetros.']);
+        }
+
+        $data = $request->validate([
+            'parametros' => ['required', 'array'],
+        ]);
+
+        $parametrosEbr = app(ParametrosEbr::class);
+        $errores = $parametrosEbr->validar($data['parametros']);
+
+        if ($errores !== []) {
+            return back()->withErrors(['parametros' => $errores])->withInput();
+        }
+
+        $advertencias = $parametrosEbr->advertencias($data['parametros']);
+        $mitigantes = $this->mitigantesConEfecto(
+            $data['parametros']['mitigantes'] ?? [],
+            $data['parametros']['niveles_efectividad'] ?? null
+        );
+
+        $ejercicio->update([
+            'parametros' => $data['parametros'],
+            'mitigantes' => $mitigantes,
+            'requiere_recalculo' => $ejercicio->resultados !== null,
+        ]);
+
+        return back()->with('toast', [
+            'type' => $advertencias === [] ? 'success' : 'warning',
+            'message' => $advertencias === []
+                ? 'Parámetros actualizados. Recalcula el ejercicio para aplicar los cambios.'
+                : 'Parámetros guardados con advertencias: '.implode(' ', $advertencias),
+        ]);
     }
 
     public function calcular(EbrEjercicio $ejercicio, CalculadoraEbr $calculadora)
@@ -264,13 +335,44 @@ class EbrController extends Controller
             ->orderByDesc('anio')
             ->first();
 
+        $parametrosEbr = app(ParametrosEbr::class);
+        $parametros = $ejercicio->parametros ?: $parametrosEbr->resolver($ejercicio);
+        $versionId = $ejercicio->parametros_version_id ?: $parametrosEbr->activo()->id;
+
         $resultado = $calculadora->calcular($ejercicio, $anterior ? [
             'anio' => $anterior->anio,
             'resultados' => $anterior->resultados,
-        ] : null);
+        ] : null, $parametros);
 
-        DB::transaction(function () use ($ejercicio, $resultado) {
+        $hash = $parametrosEbr->huella($parametros, [
+            'resumen_datos' => $resultado['resultados']['resumen_datos'] ?? [],
+            'insumos' => [
+                'polizas' => $ejercicio->polizas()->where('excluida', false)->count(),
+                'siniestros' => $ejercicio->siniestros()->count(),
+                'alertas' => $ejercicio->alertas()->count(),
+                'datos_hash' => hash('sha256', implode('|', [
+                    $ejercicio->polizas()->orderBy('id')->get()->toJson(),
+                    $ejercicio->siniestros()->orderBy('id')->get()->toJson(),
+                    $ejercicio->alertas()->orderBy('id')->get()->toJson(),
+                ])),
+            ],
+        ]);
+
+        $archivos = app(ExportadorTraza::class)->guardar(
+            $ejercicio,
+            $resultado['detalles'] ?? [],
+            $hash
+        );
+
+        $categorias = $resultado['traza']['categorias'] ?? [];
+        $metaTraza = $resultado['traza']['meta'] ?? [];
+
+        DB::transaction(function () use ($ejercicio, $resultado, $parametros, $versionId, $hash, $categorias, $metaTraza, $archivos) {
             $ejercicio->update([
+                'parametros_version_id' => $versionId,
+                'parametros' => $parametros,
+                'hash_calculo' => $hash,
+                'requiere_recalculo' => false,
                 'resultados' => $resultado['resultados'],
                 'totales' => $resultado['totales'],
                 'comparativo' => $resultado['resultados']['comparativo'] ?? null,
@@ -279,6 +381,27 @@ class EbrController extends Controller
                 'calculado_por' => auth()->id(),
                 'calculado_at' => now(),
             ]);
+
+            foreach ($categorias as $categoria) {
+                $clave = $categoria['clave'] ?? null;
+                if (! $clave) {
+                    continue;
+                }
+
+                EbrTraza::updateOrCreate(
+                    [
+                        'ejercicio_id' => $ejercicio->id,
+                        'categoria' => $clave,
+                        'hash_calculo' => $hash,
+                    ],
+                    [
+                        'parametros_version_id' => $versionId,
+                        'contenido' => array_merge($categoria, ['meta' => $metaTraza]),
+                        'archivos' => isset($archivos[$clave]) ? ['detalle' => $archivos[$clave]] : null,
+                        'creado_por' => auth()->id(),
+                    ]
+                );
+            }
         });
 
         return redirect()->route('ebr.show', $ejercicio)->with('toast', [
@@ -326,21 +449,26 @@ class EbrController extends Controller
         return redirect()->route('ebr.index')->with('toast', ['type' => 'success', 'message' => 'Ejercicio EBR eliminado.']);
     }
 
-    private function mitigantesFijos(): array
+    private function mitigantesConEfecto(array $mitigantes, ?array $niveles = null): array
     {
-        $niveles = config('ebr.niveles_efectividad');
+        $niveles = $niveles ?? config('ebr.niveles_efectividad');
+        $catalogo = collect(config('ebr.mitigantes'))->keyBy('id');
 
-        return collect(config('ebr.mitigantes'))->map(function ($mitigante) use ($niveles) {
-            $efectividad = (float) ($niveles[$mitigante['nivel']] ?? 1);
+        return collect($mitigantes)->map(function (array $mitigante) use ($niveles, $catalogo) {
+            $id = (int) ($mitigante['id'] ?? 0);
+            $base = $catalogo->get($id) ?? $mitigante;
+            $nivel = $mitigante['nivel'] ?? $base['nivel'] ?? 'Optimizado';
+            $efectividad = (float) ($niveles[$nivel] ?? 1);
+            $max = (float) ($mitigante['max'] ?? $base['max'] ?? 0);
 
             return [
-                'id' => (int) $mitigante['id'],
-                'nombre' => $mitigante['nombre'],
-                'scope' => $mitigante['scope'],
-                'max' => (float) $mitigante['max'],
-                'nivel' => $mitigante['nivel'],
+                'id' => $id,
+                'nombre' => $base['nombre'] ?? $mitigante['nombre'] ?? '',
+                'scope' => $base['scope'] ?? $mitigante['scope'] ?? '',
+                'max' => $max,
+                'nivel' => $nivel,
                 'efectividad' => $efectividad,
-                'efecto' => round((float) $mitigante['max'] * $efectividad, 6),
+                'efecto' => round($max * $efectividad, 6),
             ];
         })->values()->all();
     }

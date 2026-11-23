@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import MetodologiaCalculo from '@/components/pages/ebr/MetodologiaCalculo.vue';
+import ParametrosEditor from '@/components/pages/ebr/ParametrosEditor.vue';
 import AppLayout from '@/layouts/AppLayout.vue';
 import { riesgoClase, scopeLabel } from '@/lib/ebr';
 import { type BreadcrumbItem } from '@/types';
@@ -8,11 +9,14 @@ import {
     AlertTriangle,
     ArrowDownRight,
     ArrowUpRight,
+    Bug,
     Calculator,
     CheckCircle2,
     Download,
     Lock,
     RefreshCw,
+    Save,
+    Settings2,
     ShieldCheck,
     Upload,
 } from 'lucide-vue-next';
@@ -27,6 +31,10 @@ interface Ejercicio {
     estado: 'borrador' | 'calculado' | 'cerrado';
     version_metodologia: string;
     mitigantes: any[];
+    parametros: any | null;
+    parametros_version: any | null;
+    hash_calculo: string | null;
+    requiere_recalculo: boolean;
     resultados: any | null;
     totales: any | null;
     comparativo: any | null;
@@ -50,6 +58,8 @@ const props = defineProps<{
     plantillas: Record<string, any>;
     mitigantesDefault: any[];
     nivelesEfectividad: Record<string, number>;
+    parametrosDefault: any;
+    trazas: any[];
     puedeEditar: boolean;
     importacionReciente: any | null;
     erroresImportacion: any[];
@@ -69,6 +79,7 @@ const tab = ref<
     | 'insumos'
     | 'resultados'
     | 'mitigantes'
+    | 'parametros'
     | 'metodologia'
     | 'advertencias'
 >('resumen');
@@ -77,6 +88,7 @@ const tabs = [
     { key: 'insumos', label: 'Insumos' },
     { key: 'resultados', label: 'Resultados' },
     { key: 'mitigantes', label: 'Mitigantes' },
+    { key: 'parametros', label: 'Parámetros' },
     { key: 'metodologia', label: 'Metodología' },
     { key: 'advertencias', label: 'Advertencias' },
 ] as const;
@@ -110,6 +122,32 @@ const mitigantesIniciales = (props.mitigantesDefault ?? []).map((m: any) => {
 const mitigantesForm = useForm({
     mitigantes: JSON.parse(JSON.stringify(mitigantesIniciales)),
 });
+
+const parametrosForm = useForm({
+    parametros: JSON.parse(
+        JSON.stringify(
+            props.ejercicio.parametros ?? props.parametrosDefault ?? {},
+        ),
+    ),
+});
+
+function guardarMitigantes(): void {
+    mitigantesForm.put(`/ebr/${props.ejercicio.id}/mitigantes`, {
+        preserveScroll: true,
+    });
+}
+
+function guardarParametros(): void {
+    parametrosForm.put(`/ebr/${props.ejercicio.id}/parametros`, {
+        preserveScroll: true,
+    });
+}
+
+function restaurarParametros(): void {
+    parametrosForm.parametros = JSON.parse(
+        JSON.stringify(props.parametrosDefault ?? {}),
+    );
+}
 
 function subir(tipo: 'clientes' | 'siniestros' | 'alertas', event: Event) {
     const input = event.target as HTMLInputElement;
@@ -180,13 +218,25 @@ function num(valor: number | undefined) {
     return Number(valor ?? 0).toFixed(2);
 }
 
+const nivelesActuales = computed<Record<string, number>>(
+    () =>
+        props.ejercicio.parametros?.niveles_efectividad ??
+        props.nivelesEfectividad ??
+        {},
+);
+
+function setPorcentajeMitigante(mitigante: any, evento: Event): void {
+    const valor = Number((evento.target as HTMLInputElement).value);
+    mitigante.max = Number.isFinite(valor) ? valor / 100 : 0;
+}
+
 const mitigantesEntidad = computed(() =>
     (mitigantesForm.mitigantes as any[])
         .filter((m) => m.scope === 'entidad')
         .reduce(
             (total, m) =>
                 total +
-                (Number(m.max) || 0) * (props.nivelesEfectividad[m.nivel] ?? 1),
+                (Number(m.max) || 0) * (nivelesActuales.value[m.nivel] ?? 1),
             0,
         ),
 );
@@ -227,6 +277,21 @@ function estadoImportacion(estado: string) {
                         {{ ejercicio.fecha_fin }} · {{ ejercicio.estado }}
                     </p>
                 </div>
+                <div class="flex flex-wrap gap-2">
+                    <a
+                        v-if="ejercicio.resultados"
+                        :href="`/ebr/${ejercicio.id}/traza`"
+                        class="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-neutral-700 dark:text-slate-200 dark:hover:bg-neutral-800"
+                    >
+                        <Bug class="h-4 w-4" /> Depurar cálculo
+                    </a>
+                    <a
+                        href="/ebr/parametros"
+                        class="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-neutral-700 dark:text-slate-200 dark:hover:bg-neutral-800"
+                    >
+                        <Settings2 class="h-4 w-4" /> Parámetros
+                    </a>
+                </div>
                 <div v-if="puedeEditar" class="flex flex-wrap gap-2">
                     <button
                         class="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-60"
@@ -264,6 +329,15 @@ function estadoImportacion(estado: string) {
                 "
             >
                 {{ toast.message }}
+            </div>
+
+            <div
+                v-if="ejercicio.requiere_recalculo"
+                class="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+            >
+                <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
+                Los parámetros o mitigantes cambiaron después del último
+                cálculo. Recalcula el EBR para aplicar los cambios.
             </div>
 
             <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -1100,13 +1174,15 @@ function estadoImportacion(estado: string) {
                     >
                         <h2 class="font-semibold">Mitigantes del ejercicio</h2>
                         <p class="text-xs text-slate-500">
-                            Los mitigantes de la metodología 2025 son fijos: 20%
-                            en el indicador de producto, 10% en el elemento de
-                            clientes y 35% a nivel entidad.
+                            Los valores iniciales son los de la metodología
+                            2025, pero puedes editar el máximo y el nivel de
+                            efectividad. El nombre y el alcance permanecen
+                            fijos.
                         </p>
                         <p class="mt-1 text-xs text-slate-500">
                             El efecto se calcula como porcentaje máximo × nivel
-                            de efectividad definido en la metodología.
+                            de efectividad. Después de guardar, recalcula el
+                            ejercicio para aplicar los cambios.
                         </p>
                     </div>
                     <div class="overflow-x-auto">
@@ -1138,26 +1214,61 @@ function estadoImportacion(estado: string) {
                                         {{ scopeLabel(m.scope) }}
                                     </td>
                                     <td class="px-4 py-3">
-                                        <span class="font-medium">{{
-                                            pct(m.max)
-                                        }}</span>
-                                        <span
-                                            class="ml-1 text-xs text-slate-400"
-                                            >fijo</span
-                                        >
+                                        <div class="flex items-center gap-1">
+                                            <input
+                                                type="number"
+                                                min="0"
+                                                max="100"
+                                                step="0.01"
+                                                class="w-24 rounded-lg border border-slate-300 px-2 py-1 text-sm dark:border-neutral-700 dark:bg-neutral-900"
+                                                :value="
+                                                    (
+                                                        Number(m.max ?? 0) * 100
+                                                    ).toFixed(2)
+                                                "
+                                                :disabled="
+                                                    !puedeEditar ||
+                                                    ejercicio.estado ===
+                                                        'cerrado'
+                                                "
+                                                @input="
+                                                    setPorcentajeMitigante(
+                                                        m,
+                                                        $event,
+                                                    )
+                                                "
+                                            />
+                                            <span class="text-xs text-slate-400"
+                                                >%</span
+                                            >
+                                        </div>
                                     </td>
                                     <td class="px-4 py-3">
-                                        <span class="text-xs text-slate-500"
-                                            >{{ m.nivel }} (fijo)</span
+                                        <select
+                                            v-model="m.nivel"
+                                            class="rounded-lg border border-slate-300 px-2 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900"
+                                            :disabled="
+                                                !puedeEditar ||
+                                                ejercicio.estado === 'cerrado'
+                                            "
                                         >
+                                            <option
+                                                v-for="(
+                                                    valor, nivel
+                                                ) in nivelesActuales"
+                                                :key="nivel"
+                                                :value="nivel"
+                                            >
+                                                {{ nivel }} ({{ pct(valor) }})
+                                            </option>
+                                        </select>
                                     </td>
                                     <td class="px-4 py-3 font-semibold">
                                         {{
                                             pct(
                                                 (Number(m.max) || 0) *
-                                                    (nivelesEfectividad[
-                                                        m.nivel
-                                                    ] ?? 1),
+                                                    (nivelesActuales[m.nivel] ??
+                                                        1),
                                             )
                                         }}
                                     </td>
@@ -1183,10 +1294,19 @@ function estadoImportacion(estado: string) {
                         </p>
                     </div>
                     <div
-                        class="border-t border-slate-200 px-4 py-3 text-xs text-slate-500 dark:border-neutral-800"
+                        class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-4 py-3 text-xs text-slate-500 dark:border-neutral-800"
                     >
-                        Los porcentajes y niveles de efectividad no son
-                        editables en la metodología 2025.
+                        <span>
+                            Se conserva el valor de referencia 2025: 20%
+                            producto, 10% clientes y 35% entidad.
+                        </span>
+                        <button
+                            v-if="puedeEditar && ejercicio.estado !== 'cerrado'"
+                            class="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900"
+                            @click="guardarMitigantes"
+                        >
+                            <Save class="h-3.5 w-3.5" /> Guardar mitigantes
+                        </button>
                     </div>
                 </div>
                 <div
@@ -1212,6 +1332,57 @@ function estadoImportacion(estado: string) {
                         </button>
                     </div>
                 </div>
+            </div>
+
+            <div v-if="tab === 'parametros'" class="space-y-4">
+                <div
+                    class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-neutral-800 dark:bg-neutral-950"
+                >
+                    <div>
+                        <h2 class="font-semibold">Parámetros del ejercicio</h2>
+                        <p class="mt-1 max-w-2xl text-xs text-slate-500">
+                            Este es el snapshot que se usará al calcular. Los
+                            valores iniciales son los de la metodología 2025.
+                            Puedes ajustarlos y guardarlos solo para este
+                            ejercicio.
+                        </p>
+                        <p class="mt-1 text-xs text-slate-500">
+                            Versión de referencia:
+                            {{ ejercicio.parametros_version?.version ?? '—' }}
+                        </p>
+                    </div>
+                    <div class="flex flex-wrap gap-2">
+                        <button
+                            class="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold hover:bg-slate-100 dark:border-neutral-700 dark:hover:bg-neutral-800"
+                            :disabled="
+                                !puedeEditar || ejercicio.estado === 'cerrado'
+                            "
+                            @click="restaurarParametros"
+                        >
+                            <RefreshCw class="h-4 w-4" /> Restaurar 2025
+                        </button>
+                        <button
+                            class="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-sm font-semibold text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                            :disabled="
+                                !puedeEditar || ejercicio.estado === 'cerrado'
+                            "
+                            @click="guardarParametros"
+                        >
+                            <Save class="h-4 w-4" /> Guardar parámetros
+                        </button>
+                    </div>
+                </div>
+
+                <ParametrosEditor
+                    :model-value="parametrosForm.parametros"
+                    :niveles-efectividad="
+                        parametrosForm.parametros?.niveles_efectividad ??
+                        nivelesEfectividad
+                    "
+                    :solo-lectura="
+                        !puedeEditar || ejercicio.estado === 'cerrado'
+                    "
+                />
             </div>
 
             <MetodologiaCalculo

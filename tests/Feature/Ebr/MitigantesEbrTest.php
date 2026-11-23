@@ -62,25 +62,26 @@ function ebrPayloadMitigantes(): array
     ])->all();
 }
 
-test('mantiene fijos los niveles de efectividad de la metodologia 2025', function () {
+test('permite editar el maximo y el nivel de efectividad de los mitigantes', function () {
     $user = ebrUsuarioEditor();
     $ejercicio = ebrEjercicioMitigantes();
     $payload = ebrPayloadMitigantes();
     $payload[0]['nivel'] = 'Monitoreado';
+    $payload[0]['max'] = 0.4;
 
     $this->actingAs($user)
         ->put(route('ebr.mitigantes', $ejercicio), ['mitigantes' => $payload])
-        ->assertSessionHasErrors('mitigantes');
+        ->assertSessionHasNoErrors();
 
     $ejercicio->refresh();
 
-    expect($ejercicio->mitigantes[0]['nivel'])->toBe('Optimizado')
-        ->and($ejercicio->mitigantes[0]['efecto'])->toBe(0.2)
+    expect($ejercicio->mitigantes[0]['nivel'])->toBe('Monitoreado')
+        ->and($ejercicio->mitigantes[0]['efecto'])->toBe(0.3)
         ->and($ejercicio->mitigantes[0]['scope'])->toBe('producto_1_2')
-        ->and($ejercicio->mitigantes[0]['max'])->toBe(0.2);
+        ->and($ejercicio->mitigantes[0]['max'])->toBe(0.4);
 });
 
-test('rechaza alteraciones de alcance, nombre o maximo', function (string $campo, mixed $valor) {
+test('rechaza alteraciones de alcance o nombre', function (string $campo, mixed $valor) {
     $user = ebrUsuarioEditor();
     $ejercicio = ebrEjercicioMitigantes();
     $payload = ebrPayloadMitigantes();
@@ -94,8 +95,18 @@ test('rechaza alteraciones de alcance, nombre o maximo', function (string $campo
 })->with([
     'alcance' => ['scope', 'entidad'],
     'nombre' => ['nombre', 'Otro nombre'],
-    'maximo' => ['max', 1],
 ]);
+
+test('rechaza un maximo fuera de rango', function () {
+    $user = ebrUsuarioEditor();
+    $ejercicio = ebrEjercicioMitigantes();
+    $payload = ebrPayloadMitigantes();
+    $payload[0]['max'] = 1.5;
+
+    $this->actingAs($user)
+        ->put(route('ebr.mitigantes', $ejercicio), ['mitigantes' => $payload])
+        ->assertSessionHasErrors('mitigantes.0.max');
+});
 
 test('rechaza mitigantes duplicados', function () {
     $user = ebrUsuarioEditor();

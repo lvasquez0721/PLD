@@ -25,13 +25,22 @@ class CalculadoraEbr
 
     private Carbon $fechaCorte;
 
+    private array $parametros = [];
+
+    private ?TrazaEbr $traza = null;
+
     public function __construct()
     {
         $this->config = config('ebr');
     }
 
-    public function calcular(EbrEjercicio $ejercicio, ?array $resultadoAnterior = null): array
+    public function calcular(EbrEjercicio $ejercicio, ?array $resultadoAnterior = null, ?array $parametros = null): array
     {
+        $parametrosEbr = app(ParametrosEbr::class);
+        $this->parametros = $parametros ?? $ejercicio->parametros ?? $parametrosEbr->resolver($ejercicio);
+        $this->config = ParametrosEbr::fusionarConfig(config('ebr'), $this->parametros);
+        $this->traza = new TrazaEbr($ejercicio, $this->parametros);
+
         $this->advertencias = [];
 
         if ($ejercicio->fecha_inicio && $ejercicio->fecha_fin) {
@@ -172,7 +181,28 @@ class CalculadoraEbr
             'nivel' => $institucion['nivel'],
         ];
 
-        return ['resultados' => $resultados, 'totales' => $totales, 'advertencias' => $resultados['advertencias']];
+        $this->construirTraza(
+            $ejercicio,
+            $incluidas,
+            $siniestros,
+            $alertas,
+            $alertasPeriodo,
+            $alertasProcedentes,
+            $resultados,
+            $mitigantes,
+            $polizas,
+            $siniestrosImportados,
+            $alertasImportadas,
+        );
+
+        return [
+            'resultados' => $resultados,
+            'totales' => $totales,
+            'advertencias' => $resultados['advertencias'],
+            'traza' => $this->traza?->toArray(),
+            'detalles' => $this->traza?->detalles() ?? [],
+            'parametros' => $this->parametros,
+        ];
     }
 
     private function calcularProductos(array $polizas, array $siniestros, array $mitigantes): array
@@ -345,6 +375,7 @@ class CalculadoraEbr
                 $inherente = min(5, (float) ($scoresPorMetrica[$metricaDominante] ?? 0));
                 $mitigante = $indicador['clave'] === 'actividad' ? $this->efectoMitigante($mitigantes, 'cliente_actividad') : 0.0;
                 $residual = $inherente * (1 - $mitigante);
+                $etiquetas = $cfg['etiquetas'][$indicador['clave']] ?? [];
 
                 $indicadores[] = [
                     'clave' => $indicador['clave'],
@@ -357,9 +388,9 @@ class CalculadoraEbr
                     'mitigante' => $mitigante,
                     'residual' => round($residual, 6),
                     'nivel_residual' => $this->nivel($residual),
-                    'buckets' => array_map(function ($bucket, $i) use ($indicador, $escala) {
+                    'buckets' => array_map(function ($bucket, $i) use ($etiquetas, $escala) {
                         return [
-                            'etiqueta' => $indicador['etiquetas'][$i] ?? ('Escala '.($i + 1)),
+                            'etiqueta' => $etiquetas[$i] ?? ('Escala '.($i + 1)),
                             'puntaje' => (float) $escala[$i],
                             'distribuciones' => $bucket,
                         ];
@@ -614,6 +645,10 @@ class CalculadoraEbr
             'pais' => $paisPrincipal,
             'paises' => array_values($detallePaises),
             'estados' => array_values($detalleEstados),
+            'elemento_pais_inherente' => round($elementoPaisInh, 6),
+            'elemento_pais_residual' => round($elementoPaisRes, 6),
+            'elemento_estados_inherente' => round($elementoEstadosInh, 6),
+            'elemento_estados_residual' => round($elementoEstadosRes, 6),
             'inherente' => round($inherente, 6),
             'nivel' => $this->nivel($inherente),
             'residual' => round($residual, 6),
@@ -1296,6 +1331,1170 @@ class CalculadoraEbr
         }
 
         return min(1.0, max(0.0, $efecto));
+    }
+
+    private function construirTraza(
+        EbrEjercicio $ejercicio,
+        array $polizas,
+        array $siniestros,
+        array $alertas,
+        array $alertasPeriodo,
+        array $alertasProcedentes,
+        array $resultados,
+        array $mitigantes,
+        array $polizasImportadas,
+        array $siniestrosImportados,
+        array $alertasImportadas,
+    ): void {
+        $this->trazaResumen(
+            $ejercicio,
+            $polizas,
+            $siniestros,
+            $alertas,
+            $alertasPeriodo,
+            $alertasProcedentes,
+            $resultados,
+            $polizasImportadas,
+            $siniestrosImportados,
+            $alertasImportadas,
+        );
+        $this->trazaProductos($polizas, $siniestros, $mitigantes, $resultados['elementos']['productos']);
+        $this->trazaClientes($polizas, $siniestros, $mitigantes, $resultados['elementos']['clientes']);
+        $this->trazaPaises($polizas, $siniestros, $resultados['elementos']['geografia']);
+        $this->trazaCanales($polizas, $siniestros, $resultados['elementos']['canales']);
+        $this->trazaTransacciones($alertas, $alertasPeriodo, $alertasImportadas, $resultados['elementos']['transacciones']);
+        $this->trazaMitigantes($mitigantes);
+        $this->trazaInstitucion($resultados['institucion']);
+    }
+
+    private function trazaResumen(
+        EbrEjercicio $ejercicio,
+        array $polizas,
+        array $siniestros,
+        array $alertas,
+        array $alertasPeriodo,
+        array $alertasProcedentes,
+        array $resultados,
+        array $polizasImportadas,
+        array $siniestrosImportados,
+        array $alertasImportadas,
+    ): void {
+        $resumen = $resultados['resumen_datos'];
+        $institucion = $resultados['institucion'];
+
+        $this->traza->categoria('resumen', 'Resumen', [
+            'inherente' => $institucion['inherente'] ?? null,
+            'residual' => $institucion['residual'] ?? null,
+            'residual_final' => $institucion['residual_final'] ?? null,
+            'nivel' => $institucion['nivel'] ?? null,
+        ]);
+
+        $importaciones = $ejercicio->importaciones()->latest()->get()->map(fn ($i) => [
+            'id' => $i->id,
+            'tipo' => $i->tipo,
+            'archivo' => $i->nombre_archivo,
+            'hash' => $i->hash,
+            'total_filas' => $i->total_filas,
+            'filas_validas' => $i->filas_validas,
+            'filas_error' => $i->filas_error,
+            'estado' => $i->estado,
+            'fecha' => $i->created_at?->format('Y-m-d H:i:s'),
+        ])->all();
+
+        $this->traza->paso('resumen', [
+            'orden' => 10,
+            'tipo' => 'entrada',
+            'titulo' => 'Insumos importados',
+            'descripcion' => 'Cada archivo conserva su hash, filas leídas, filas válidas y errores. Las filas válidas son las que pasan a la base del ejercicio.',
+            'fuente' => [
+                'tabla' => 'ebr_importaciones',
+                'campos' => ['tipo', 'nombre_archivo', 'hash', 'total_filas', 'filas_validas', 'filas_error', 'estado'],
+                'filtros' => ['ejercicio_id' => $ejercicio->id],
+            ],
+            'entrada' => ['importaciones' => count($importaciones)],
+            'formula' => 'Filas válidas = total_filas − filas_error',
+            'calculo' => $importaciones,
+            'salida' => [
+                'polizas_importadas' => count($polizasImportadas),
+                'siniestros_importados' => count($siniestrosImportados),
+                'alertas_importadas' => count($alertasImportadas),
+            ],
+        ]);
+
+        $this->traza->paso('resumen', [
+            'orden' => 20,
+            'tipo' => 'filtro',
+            'titulo' => 'Filtros y depuración de insumos',
+            'descripcion' => 'Se excluyen pólizas marcadas como excluidas; los siniestros y alertas solo entran si se pueden vincular a una póliza o cliente del periodo.',
+            'fuente' => [
+                'tabla' => 'ebr_polizas, ebr_siniestros, ebr_alertas',
+                'campos' => ['excluida', 'no_poliza', 'no_cliente', 'fecha_deteccion'],
+                'filtros' => ['excluida' => false, 'periodo' => [$ejercicio->fecha_inicio?->format('Y-m-d'), $ejercicio->fecha_fin?->format('Y-m-d')]],
+            ],
+            'entrada' => [
+                'polizas_importadas' => count($polizasImportadas),
+                'siniestros_importados' => count($siniestrosImportados),
+                'alertas_importadas' => count($alertasImportadas),
+            ],
+            'formula' => 'Incluidas = registros importados − excluidos − no vinculados',
+            'calculo' => [
+                ['concepto' => 'Pólizas incluidas', 'valor' => count($polizas), 'detalle' => 'excluida = false'],
+                ['concepto' => 'Siniestros incluidos', 'valor' => count($siniestros), 'detalle' => 'póliza incluida en el periodo'],
+                ['concepto' => 'Alertas vinculadas', 'valor' => count($alertas), 'detalle' => 'póliza o cliente incluido'],
+                ['concepto' => 'Alertas en periodo', 'valor' => count($alertasPeriodo), 'detalle' => 'fecha_deteccion dentro del periodo'],
+                ['concepto' => 'Alertas procedentes vinculadas', 'valor' => count($alertasProcedentes), 'detalle' => 'procedio = true'],
+            ],
+            'salida' => [
+                'polizas' => $resumen['polizas'],
+                'clientes' => $resumen['clientes'],
+                'siniestros' => $resumen['siniestros'],
+            ],
+        ]);
+
+        $this->traza->paso('resumen', [
+            'orden' => 30,
+            'tipo' => 'agregacion',
+            'titulo' => 'Universo del cálculo',
+            'descripcion' => 'Se cuentan pólizas y clientes únicos. Las operaciones y montos se suman después de convertir cada importe a pesos con el tipo de cambio del registro.',
+            'fuente' => [
+                'tabla' => 'ebr_polizas, ebr_siniestros',
+                'campos' => ['no_poliza', 'no_cliente', 'num_operaciones_entrada', 'prima_total', 'tipo_cambio', 'num_operaciones_salida', 'monto_pagado'],
+            ],
+            'entrada' => ['polizas' => count($polizas), 'siniestros' => count($siniestros)],
+            'formula' => 'Monto MXN = monto × tipo_cambio; total = Σ montos MXN; únicos = count(distinct clave)',
+            'calculo' => [
+                ['concepto' => 'Pólizas únicas', 'valor' => $resumen['polizas'], 'formula' => 'count(distinct no_poliza)'],
+                ['concepto' => 'Clientes únicos', 'valor' => $resumen['clientes'], 'formula' => 'count(distinct no_cliente)'],
+                ['concepto' => 'Operaciones de entrada', 'valor' => $resumen['operaciones_entrada'], 'formula' => 'Σ num_operaciones_entrada'],
+                ['concepto' => 'Monto de entrada', 'valor' => $resumen['monto_entrada'], 'formula' => 'Σ(prima_total × tipo_cambio)'],
+                ['concepto' => 'Siniestros incluidos', 'valor' => $resumen['siniestros'], 'formula' => 'count(siniestros vinculados)'],
+                ['concepto' => 'Operaciones de salida', 'valor' => $resumen['operaciones_salida'], 'formula' => 'Σ num_operaciones_salida'],
+                ['concepto' => 'Monto de salida', 'valor' => $resumen['monto_salida'], 'formula' => 'Σ(monto_pagado × tipo_cambio)'],
+            ],
+            'salida' => $resumen,
+        ]);
+
+        $this->traza->paso('resumen', [
+            'orden' => 40,
+            'tipo' => 'agregacion',
+            'titulo' => 'Alertas y reportes',
+            'descripcion' => 'Las alertas se separan por fecha de detección, vínculo con el periodo y procedencia. Las relevantes son las que coinciden con los patrones del indicador 5.4.',
+            'fuente' => [
+                'tabla' => 'ebr_alertas',
+                'campos' => ['patron', 'fecha_deteccion', 'procedio', 'no_poliza', 'no_cliente', 'num_operaciones', 'monto'],
+                'filtros' => ['periodo' => [$ejercicio->fecha_inicio?->format('Y-m-d'), $ejercicio->fecha_fin?->format('Y-m-d')]],
+            ],
+            'entrada' => ['alertas_importadas' => count($alertasImportadas)],
+            'formula' => 'Incluida = vinculada ∧ procedente; Relevante = patrón ∈ patrones 5.4',
+            'calculo' => [
+                ['concepto' => 'Alertas importadas', 'valor' => count($alertasImportadas)],
+                ['concepto' => 'Alertas en periodo', 'valor' => count($alertasPeriodo)],
+                ['concepto' => 'Alertas vinculadas', 'valor' => count($alertas)],
+                ['concepto' => 'Alertas procedentes vinculadas', 'valor' => count($alertasProcedentes)],
+                ['concepto' => 'Alertas procedentes del periodo', 'valor' => $resumen['alertas_procedentes']],
+                ['concepto' => 'Alertas relevantes del periodo', 'valor' => $resumen['alertas_relevantes']],
+            ],
+            'salida' => [
+                'alertas' => $resumen['alertas'],
+                'alertas_procedentes' => $resumen['alertas_procedentes'],
+                'alertas_relevantes' => $resumen['alertas_relevantes'],
+            ],
+        ]);
+
+        $this->traza->paso('resumen', [
+            'orden' => 50,
+            'tipo' => 'resultado',
+            'titulo' => 'Advertencias del cálculo',
+            'descripcion' => 'Las advertencias no detienen el cálculo, pero señalan datos faltantes o reglas que deben revisarse.',
+            'calculo' => array_map(fn ($a) => ['advertencia' => $a], $resultados['advertencias'] ?? []),
+            'salida' => ['total' => count($resultados['advertencias'] ?? [])],
+        ]);
+
+        $filas = [];
+        foreach ($importaciones as $importacion) {
+            $filas[] = [
+                'concepto' => 'Importación '.$importacion['tipo'],
+                'valor' => $importacion['filas_validas'],
+                'detalle' => $importacion['archivo'].' | hash '.$importacion['hash'].' | errores '.$importacion['filas_error'],
+            ];
+        }
+        foreach ($resumen as $clave => $valor) {
+            $filas[] = ['concepto' => $clave, 'valor' => $valor, 'detalle' => 'resumen_datos'];
+        }
+
+        $this->traza->detalle('resumen', ['concepto', 'valor', 'detalle'], $filas);
+    }
+
+    private function trazaProductos(array $polizas, array $siniestros, array $mitigantes, array $elemento): void
+    {
+        $this->traza->categoria('productos', 'Productos y Servicios', $this->metaElemento($elemento));
+
+        $muestra = [];
+        foreach ($polizas as $poliza) {
+            $muestra[] = [
+                'origen' => 'Póliza',
+                'no_poliza' => $poliza['no_poliza'] ?? null,
+                'producto' => $poliza['producto'] ?? null,
+                'ramo' => $poliza['ramo'] ?? null,
+                'grupo_asignado' => $this->grupoProducto($poliza),
+            ];
+        }
+
+        $this->traza->paso('productos', [
+            'orden' => 10,
+            'tipo' => 'agrupacion',
+            'titulo' => 'Asignación de grupo de producto',
+            'descripcion' => 'Primero se usa el grupo_producto importado si es válido; si no, se busca el producto en el catálogo; si no, se usa el ramo; finalmente, Otro.',
+            'fuente' => [
+                'tabla' => 'ebr_polizas, ebr_cat_productos',
+                'campos' => ['grupo_producto', 'producto', 'ramo'],
+                'filtros' => ['excluida' => false],
+            ],
+            'entrada' => ['polizas' => count($polizas)],
+            'formula' => 'grupo = grupo_producto válido | catálogo[producto] | ramo | "Otro"',
+            'calculo' => $elemento['detalle'],
+            'salida' => ['grupos' => array_column($elemento['detalle'], 'grupo')],
+            'parametros' => ['grupos' => $this->config['productos']['grupos']],
+            'muestra' => array_slice($muestra, 0, 25),
+        ]);
+
+        $this->traza->paso('productos', [
+            'orden' => 20,
+            'tipo' => 'distribucion',
+            'titulo' => 'Operaciones, montos y distribución por grupo',
+            'descripcion' => 'Cada métrica del grupo se divide entre el total de la misma métrica. La suma de las distribuciones de todos los grupos es 1.',
+            'fuente' => [
+                'tabla' => 'ebr_polizas, ebr_siniestros',
+                'campos' => ['num_operaciones_entrada', 'prima_total', 'num_operaciones_salida', 'monto_pagado', 'tipo_cambio'],
+            ],
+            'entrada' => $elemento['totales'],
+            'formula' => 'distribución(grupo, métrica) = métrica(grupo) / Σ métricas de todos los grupos',
+            'calculo' => $elemento['detalle'],
+            'salida' => ['totales' => $elemento['totales']],
+        ]);
+
+        $calculo = [];
+        foreach ($elemento['detalle'] as $detalle) {
+            foreach ($elemento['indicadores'] as $indice => $indicador) {
+                $puntaje = (float) ($detalle['puntajes'][$indice] ?? 0);
+                $peso = (float) $indicador['peso'];
+                $calculo[] = [
+                    'grupo' => $detalle['grupo'],
+                    'indicador' => $indicador['codigo'].' '.$indicador['nombre'],
+                    'peso' => $peso,
+                    'puntaje' => $puntaje,
+                    'producto' => round($peso * $puntaje, 6),
+                ];
+            }
+        }
+
+        $this->traza->paso('productos', [
+            'orden' => 30,
+            'tipo' => 'score',
+            'titulo' => 'Puntaje ponderado por indicador',
+            'descripcion' => 'Cada indicador tiene un peso y cada producto un puntaje de 0 a 5. El producto es peso × puntaje.',
+            'fuente' => ['tabla' => 'config/ebr.php', 'campos' => ['productos.indicadores', 'productos.puntajes']],
+            'formula' => 'Score(grupo) = Σ(peso_indicador × puntaje_indicador)',
+            'calculo' => $calculo,
+            'salida' => array_map(fn ($d) => ['grupo' => $d['grupo'], 'inherente' => $d['inherente'], 'nivel' => $d['nivel']], $elemento['detalle']),
+            'parametros' => [
+                'indicadores' => $elemento['indicadores'],
+                'puntajes' => $this->config['productos']['puntajes'],
+                'offset' => $this->config['productos']['offset'],
+            ],
+        ]);
+
+        $this->traza->paso('productos', [
+            'orden' => 40,
+            'tipo' => 'mitigante',
+            'titulo' => 'Offset, mitigante y límites',
+            'descripcion' => 'Al score se le resta el offset del elemento. El indicador 1.2 se reduce con el mitigante de uso de efectivo. El resultado se acota entre 0 y 5.',
+            'fuente' => ['tabla' => 'config/ebr.php', 'campos' => ['productos.offset', 'mitigantes']],
+            'formula' => 'Inherente = max(0, Score − offset); Residual = max(0, Σ(peso × puntaje × (1 − mitigante_indicador)) − offset)',
+            'calculo' => array_map(fn ($d) => [
+                'grupo' => $d['grupo'],
+                'inherente' => $d['inherente'],
+                'residual' => $d['residual'],
+                'nivel' => $d['nivel'],
+                'nivel_residual' => $d['nivel_residual'],
+            ], $elemento['detalle']),
+            'salida' => ['offset' => $this->config['productos']['offset'], 'mitigante_1_2' => $this->efectoMitigante($mitigantes, 'producto_1_2')],
+            'parametros' => ['offset' => $this->config['productos']['offset'], 'mitigante_1_2' => $this->efectoMitigante($mitigantes, 'producto_1_2')],
+        ]);
+
+        $calculo = [];
+        foreach (['contratos', 'ops_in', 'ops_out', 'monto_in', 'monto_out'] as $metrica) {
+            $suma = 0.0;
+            $filas = [];
+            foreach ($elemento['detalle'] as $detalle) {
+                $distribucion = (float) ($detalle['distribuciones'][$metrica] ?? 0);
+                $aporte = (float) $detalle['inherente'] * $distribucion;
+                $suma += $aporte;
+                $filas[] = ['grupo' => $detalle['grupo'], 'distribucion' => $distribucion, 'inherente' => $detalle['inherente'], 'aporte' => $aporte];
+            }
+            $calculo[] = ['metrica' => $metrica, 'suma' => round($suma, 6), 'detalle' => $filas];
+        }
+
+        $this->traza->paso('productos', [
+            'orden' => 50,
+            'tipo' => 'agregacion',
+            'titulo' => 'Agregación del elemento',
+            'descripcion' => 'Se calcula el score ponderado para cada métrica y se toma el mayor. Así se evita diluir el riesgo entre grupos grandes y pequeños.',
+            'formula' => 'Elemento = max_metrica( Σ_grupo inherente_grupo × distribución_grupo,métrica )',
+            'calculo' => $calculo,
+            'salida' => $this->metaElemento($elemento),
+            'parametros' => ['metricas' => ['contratos', 'ops_in', 'ops_out', 'monto_in', 'monto_out']],
+            'muestra' => array_slice($muestra, 0, 25),
+        ]);
+
+        $this->detalleProductos($polizas, $siniestros);
+    }
+
+    private function trazaClientes(array $polizas, array $siniestros, array $mitigantes, array $elemento): void
+    {
+        $this->traza->categoria('clientes', 'Clientes', $this->metaElemento($elemento));
+
+        $this->traza->paso('clientes', [
+            'orden' => 10,
+            'tipo' => 'entrada',
+            'titulo' => 'Universo de clientes',
+            'descripcion' => 'Se separan personas físicas y morales. Los clientes únicos se cuentan por no_cliente; las operaciones y montos se suman por separado.',
+            'fuente' => [
+                'tabla' => 'ebr_polizas, ebr_siniestros',
+                'campos' => ['tipo_persona', 'no_cliente', 'num_operaciones_entrada', 'prima_total', 'num_operaciones_salida', 'monto_pagado'],
+            ],
+            'entrada' => ['polizas' => count($polizas), 'siniestros' => count($siniestros)],
+            'formula' => 'Clientes = count(distinct no_cliente); Operaciones = Σ num_operaciones; Monto = Σ(monto × tipo_cambio)',
+            'calculo' => [
+                ['tipo' => 'Persona Física', 'metricas' => $elemento['pf']['metricas']],
+                ['tipo' => 'Persona Moral', 'metricas' => $elemento['pm']['metricas']],
+            ],
+            'salida' => ['pf' => $this->metaElemento($elemento['pf']), 'pm' => $this->metaElemento($elemento['pm'])],
+        ]);
+
+        foreach (['pf' => 'Personas Físicas', 'pm' => 'Personas Morales'] as $clave => $titulo) {
+            $tipo = $elemento[$clave];
+            $nombreTipo = $clave === 'pf' ? 'Persona Física' : 'Persona Moral';
+            $polizasTipo = array_values(array_filter($polizas, fn ($p) => ($p['tipo_persona'] ?? '') === $nombreTipo));
+            $siniestrosTipo = array_values(array_filter($siniestros, fn ($s) => ($s['tipo_persona'] ?? '') === $nombreTipo));
+            $cfg = $this->config['clientes'][$clave];
+
+            foreach ($tipo['indicadores'] as $indicador) {
+                $conteos = $this->conteosBucketCliente($polizasTipo, $siniestrosTipo, $cfg, $indicador['clave']);
+
+                $this->traza->paso('clientes', [
+                    'tipo' => 'distribucion',
+                    'titulo' => "Distribución · {$indicador['codigo']} {$indicador['nombre']} · {$titulo}",
+                    'descripcion' => 'Cada rango se cuenta por clientes únicos y se expresa como porcentaje del total. El score de cada métrica es la suma de puntaje × distribución.',
+                    'fuente' => [
+                        'tabla' => 'ebr_polizas, ebr_siniestros',
+                        'campos' => ['no_cliente', 'fecha_nacimiento', 'fecha_constitucion', 'fecha_primera_relacion', 'estado', 'actividad_nivel_riesgo', 'categoria_pld'],
+                    ],
+                    'entrada' => $tipo['metricas'],
+                    'formula' => 'distribución(rango) = clientes_rango / total_clientes; score_métrica = Σ(puntaje_rango × distribución_rango)',
+                    'calculo' => $this->filasBuckets($indicador, $tipo['metricas'], $conteos),
+                    'salida' => [
+                        'metrica_dominante' => $indicador['metrica_dominante'],
+                        'inherente' => $indicador['inherente'],
+                        'nivel' => $indicador['nivel'],
+                        'mitigante' => $indicador['mitigante'],
+                        'residual' => $indicador['residual'],
+                    ],
+                    'parametros' => [
+                        'peso' => $indicador['peso'],
+                        'escala' => $indicador['escala'] ?? [],
+                    ],
+                ]);
+            }
+        }
+
+        $edad = collect($elemento['pf']['indicadores'])->firstWhere('clave', 'edad');
+        if ($edad) {
+            $conteos = $this->conteosEdadPersonasFisicas($polizas, $siniestros);
+            $filas = [];
+
+            foreach ($edad['buckets'] as $indice => $bucket) {
+                $clientes = count($conteos[$indice]['clientes'] ?? []);
+                $operacionesEntrada = (int) ($conteos[$indice]['ops_in'] ?? 0);
+                $operacionesSalida = (int) ($conteos[$indice]['ops_out'] ?? 0);
+
+                if ($bucket['etiqueta'] === 'No definido' && $clientes === 0 && $operacionesEntrada === 0 && $operacionesSalida === 0) {
+                    continue;
+                }
+
+                $filas[] = [
+                    'rango' => $bucket['etiqueta'],
+                    'clientes' => $clientes,
+                    'operaciones_entrada' => $operacionesEntrada,
+                    'operaciones_salida' => $operacionesSalida,
+                    'pct_clientes' => $this->dividir($clientes, (float) $elemento['pf']['metricas']['clientes']),
+                    'pct_operaciones_entrada' => $this->dividir($operacionesEntrada, (float) $elemento['pf']['metricas']['ops_in']),
+                    'pct_operaciones_salida' => $this->dividir($operacionesSalida, (float) $elemento['pf']['metricas']['ops_out']),
+                ];
+            }
+
+            $filas[] = [
+                'rango' => 'Total',
+                'clientes' => $elemento['pf']['metricas']['clientes'],
+                'operaciones_entrada' => $elemento['pf']['metricas']['ops_in'],
+                'operaciones_salida' => $elemento['pf']['metricas']['ops_out'],
+                'pct_clientes' => 1,
+                'pct_operaciones_entrada' => 1,
+                'pct_operaciones_salida' => 1,
+            ];
+
+            $this->traza->paso('clientes', [
+                'orden' => 140,
+                'tipo' => 'distribucion',
+                'titulo' => 'Tabla de rangos de edad · Personas Físicas',
+                'descripcion' => 'Equivale a la tabla del informe: número de clientes, operaciones de entrada y salida, y sus porcentajes por rango de edad.',
+                'fuente' => [
+                    'tabla' => 'ebr_polizas',
+                    'campos' => ['fecha_nacimiento', 'edad', 'num_operaciones_entrada'],
+                    'filtros' => ['tipo_persona' => 'Persona Física'],
+                ],
+                'entrada' => ['total_clientes' => $elemento['pf']['metricas']['clientes'], 'total_operaciones_entrada' => $elemento['pf']['metricas']['ops_in'], 'total_operaciones_salida' => $elemento['pf']['metricas']['ops_out']],
+                'formula' => '% = conteo_rango / total; conteo = % × total',
+                'calculo' => $filas,
+                'salida' => ['rangos' => array_column($filas, 'rango')],
+                'parametros' => ['escala_edad' => $edad['escala'] ?? []],
+            ]);
+        }
+
+        $calculo = [];
+        foreach (['pf' => 'Personas Físicas', 'pm' => 'Personas Morales'] as $clave => $titulo) {
+            foreach ($elemento[$clave]['indicadores'] as $indicador) {
+                $calculo[] = [
+                    'tipo' => $titulo,
+                    'indicador' => $indicador['codigo'].' '.$indicador['nombre'],
+                    'peso' => $indicador['peso'],
+                    'inherente' => $indicador['inherente'],
+                    'mitigante' => $indicador['mitigante'],
+                    'residual' => $indicador['residual'],
+                    'metrica_dominante' => $indicador['metrica_dominante'],
+                ];
+            }
+        }
+
+        $this->traza->paso('clientes', [
+            'orden' => 150,
+            'tipo' => 'score',
+            'titulo' => 'Score por indicador, offset y mitigante',
+            'descripcion' => 'Cada indicador se pondera y se resta el offset del tipo de persona. El indicador de Actividad Económica recibe el mitigante de actividad; el elemento recibe además el mitigante de Debida Diligencia.',
+            'formula' => 'Score_tipo = max(0, Σ(peso × score_indicador) − offset); Residual_tipo = max(0, Σ(peso × residual_indicador) − offset)',
+            'calculo' => $calculo,
+            'salida' => [
+                'pf' => $this->metaElemento($elemento['pf']),
+                'pm' => $this->metaElemento($elemento['pm']),
+                'mitigante_actividad' => $this->efectoMitigante($mitigantes, 'cliente_actividad'),
+                'mitigante_elemento' => $this->efectoMitigante($mitigantes, 'cliente_elemento'),
+            ],
+            'parametros' => [
+                'offset_pf' => $this->config['clientes']['pf']['offset'],
+                'offset_pm' => $this->config['clientes']['pm']['offset'],
+                'referencia_metrica_pf' => $this->config['clientes']['pf']['referencia_metrica'] ?? null,
+            ],
+        ]);
+
+        $calculo = [];
+        foreach (['clientes', 'ops_in', 'ops_out', 'monto_in', 'monto_out'] as $metrica) {
+            $filas = [];
+            $suma = 0.0;
+            foreach (['pf' => 'Personas Físicas', 'pm' => 'Personas Morales'] as $clave => $titulo) {
+                $distribucion = (float) ($elemento[$clave]['distribuciones_tipo'][$metrica] ?? 0);
+                $aporte = (float) $elemento[$clave]['inherente'] * $distribucion;
+                $suma += $aporte;
+                $filas[] = ['tipo' => $titulo, 'distribucion' => $distribucion, 'inherente' => $elemento[$clave]['inherente'], 'aporte' => $aporte];
+            }
+            $calculo[] = ['metrica' => $metrica, 'suma' => round($suma, 6), 'detalle' => $filas];
+        }
+
+        $this->traza->paso('clientes', [
+            'orden' => 160,
+            'tipo' => 'agregacion',
+            'titulo' => 'Agregación del elemento Clientes',
+            'descripcion' => 'Se pondera el score de personas físicas y morales por su distribución en cada métrica, se toma el máximo y se aplica el mitigante del elemento.',
+            'formula' => 'Elemento = max_metrica( Σ_tipo score_tipo × distribución_tipo,métrica ) × (1 − mitigante_elemento)',
+            'calculo' => $calculo,
+            'salida' => $this->metaElemento($elemento),
+            'parametros' => ['mitigante_elemento' => $this->efectoMitigante($mitigantes, 'cliente_elemento')],
+            'muestra' => array_slice($this->muestraClientes($polizas, $siniestros), 0, 25),
+        ]);
+
+        $this->detalleClientes($polizas, $siniestros);
+    }
+
+    private function trazaPaises(array $polizas, array $siniestros, array $elemento): void
+    {
+        $this->traza->categoria('paises', 'Países y Áreas Geográficas', $this->metaElemento($elemento));
+
+        $this->traza->paso('paises', [
+            'orden' => 10,
+            'tipo' => 'entrada',
+            'titulo' => 'Catálogo y normalización',
+            'descripcion' => 'Cada país y estado se normaliza contra el catálogo EBR. El score del país proviene de la jerarquización Basilea; el del estado combina índice de paz y frontera.',
+            'fuente' => [
+                'tabla' => 'ebr_cat_paises, ebr_cat_estados',
+                'campos' => ['pais', 'score_bis', 'estado', 'score_paz', 'score_frontera'],
+            ],
+            'entrada' => ['paises_detectados' => count($elemento['paises']), 'estados_detectados' => count($elemento['estados'])],
+            'formula' => 'Score_estado = score_paz × peso_paz + score_frontera × peso_frontera',
+            'calculo' => array_merge(
+                array_map(fn ($p) => ['tipo' => 'País', 'nombre' => $p['pais'], 'score' => $p['score'], 'inherente' => $p['inherente']], $elemento['paises']),
+                array_map(fn ($e) => ['tipo' => 'Estado', 'nombre' => $e['estado'], 'score' => $e['inherente'], 'inherente' => $e['inherente']], $elemento['estados']),
+            ),
+            'salida' => ['pais_principal' => $elemento['pais']['pais'] ?? null],
+            'parametros' => $this->config['geografia'],
+        ]);
+
+        $this->traza->paso('paises', [
+            'orden' => 20,
+            'tipo' => 'distribucion',
+            'titulo' => 'Operaciones, montos y distribución por país',
+            'descripcion' => 'Para cada país se acumulan operaciones de entrada y salida, montos y clientes únicos. La distribución se calcula sobre el total de la métrica.',
+            'fuente' => ['tabla' => 'ebr_polizas, ebr_siniestros', 'campos' => ['pais_nacionalidad', 'num_operaciones_entrada', 'prima_total', 'num_operaciones_salida', 'monto_pagado']],
+            'formula' => 'distribución_país,métrica = métrica_país / Σ métricas de todos los países',
+            'calculo' => $elemento['paises'],
+            'salida' => ['pais_principal' => $elemento['pais']],
+        ]);
+
+        $calculo = [];
+        foreach (['ops_out', 'monto_in', 'monto_out', 'clientes'] as $metrica) {
+            $filas = [];
+            $suma = 0.0;
+            foreach ($elemento['paises'] as $pais) {
+                $distribucion = (float) ($pais['distribuciones'][$metrica] ?? 0);
+                $aporte = (float) $pais['score'] * $distribucion;
+                $suma += $aporte;
+                $filas[] = ['pais' => $pais['pais'], 'score' => $pais['score'], 'distribucion' => $distribucion, 'aporte' => $aporte];
+            }
+            $calculo[] = ['metrica' => $metrica, 'suma' => round($suma, 6), 'detalle' => $filas];
+        }
+
+        $this->traza->paso('paises', [
+            'orden' => 30,
+            'tipo' => 'score',
+            'titulo' => 'Score del elemento por país',
+            'descripcion' => 'Se pondera el score de cada país por su distribución en cada métrica y se toma el máximo.',
+            'formula' => 'Score_país = max_metrica( Σ_país score_país × distribución_país,métrica )',
+            'calculo' => $calculo,
+            'salida' => [
+                'elemento_pais_inherente' => $elemento['elemento_pais_inherente'] ?? $elemento['pais']['elemento_inherente'] ?? null,
+                'elemento_pais_residual' => $elemento['elemento_pais_residual'] ?? $elemento['pais']['elemento_residual'] ?? null,
+            ],
+        ]);
+
+        $this->traza->paso('paises', [
+            'orden' => 40,
+            'tipo' => 'score',
+            'titulo' => 'Score del elemento por estado',
+            'descripcion' => 'Cada estado combina índice de paz y frontera. Se pondera por su distribución y se toma el máximo.',
+            'formula' => 'Score_estado = max_metrica( Σ_estado score_estado × distribución_estado,métrica )',
+            'calculo' => array_map(fn ($e) => [
+                'estado' => $e['estado'],
+                'score_paz' => $e['score_paz'],
+                'score_frontera' => $e['score_frontera'],
+                'inherente' => $e['inherente'],
+                'distribuciones' => $e['distribuciones'],
+            ], $elemento['estados']),
+            'salida' => [
+                'estados' => count($elemento['estados']),
+                'elemento_estados_inherente' => $elemento['elemento_estados_inherente'] ?? null,
+                'elemento_estados_residual' => $elemento['elemento_estados_residual'] ?? null,
+            ],
+            'parametros' => $this->config['geografia']['estados'],
+        ]);
+
+        $this->traza->paso('paises', [
+            'orden' => 50,
+            'tipo' => 'agregacion',
+            'titulo' => 'Resultado del elemento',
+            'descripcion' => 'El elemento toma el mayor score entre el análisis por país y el análisis por estado.',
+            'formula' => 'Elemento = max(Score_país, Score_estado)',
+            'calculo' => [
+                ['componente' => 'País', 'inherente' => $elemento['elemento_pais_inherente'] ?? null, 'residual' => $elemento['elemento_pais_residual'] ?? null],
+                ['componente' => 'Estados', 'inherente' => $elemento['elemento_estados_inherente'] ?? null, 'residual' => $elemento['elemento_estados_residual'] ?? null],
+            ],
+            'salida' => $this->metaElemento($elemento),
+            'muestra' => array_slice($this->muestraPaises($polizas, $siniestros), 0, 25),
+        ]);
+
+        $this->detallePaises($polizas, $siniestros);
+    }
+
+    private function trazaCanales(array $polizas, array $siniestros, array $elemento): void
+    {
+        $this->traza->categoria('canales', 'Canales de Envío y Distribución', $this->metaElemento($elemento));
+
+        $this->traza->paso('canales', [
+            'orden' => 10,
+            'tipo' => 'agrupacion',
+            'titulo' => 'Normalización de canales',
+            'descripcion' => 'Si el agente no empieza con 0, el canal es Agente. En caso contrario, se usa el canal importado; si es Agente, se clasifica como Agente, y si no, Interno.',
+            'fuente' => ['tabla' => 'ebr_polizas, ebr_siniestros', 'campos' => ['agente', 'canal']],
+            'formula' => 'Agente si agente ≠ "" y no empieza con 0; en otro caso, canal = Agente | Interno',
+            'calculo' => $elemento['detalle'],
+            'salida' => ['totales' => $elemento['totales']],
+            'parametros' => ['grupos' => $this->config['canales']['grupos']],
+            'muestra' => array_slice($this->muestraCanales($polizas, $siniestros), 0, 25),
+        ]);
+
+        $this->traza->paso('canales', [
+            'orden' => 20,
+            'tipo' => 'distribucion',
+            'titulo' => 'Distribución y score del canal',
+            'descripcion' => 'Cada canal acumula operaciones y montos. Sus indicadores se ponderan y se resta el offset del elemento.',
+            'fuente' => ['tabla' => 'ebr_polizas, ebr_siniestros', 'campos' => ['num_operaciones_entrada', 'prima_total', 'num_operaciones_salida', 'monto_pagado']],
+            'formula' => 'Score_canal = max(0, Σ(peso_indicador × puntaje_indicador) − offset)',
+            'calculo' => $elemento['detalle'],
+            'salida' => ['indicadores' => $elemento['indicadores'], 'offset' => $this->config['canales']['offset']],
+            'parametros' => $this->config['canales'],
+        ]);
+
+        $calculo = [];
+        foreach (['ops_in', 'ops_out', 'monto_in', 'monto_out'] as $metrica) {
+            $filas = [];
+            $suma = 0.0;
+            foreach ($elemento['detalle'] as $detalle) {
+                $distribucion = (float) ($detalle['distribuciones'][$metrica] ?? 0);
+                $aporte = (float) $detalle['inherente'] * $distribucion;
+                $suma += $aporte;
+                $filas[] = ['canal' => $detalle['grupo'], 'distribucion' => $distribucion, 'inherente' => $detalle['inherente'], 'aporte' => $aporte];
+            }
+            $calculo[] = ['metrica' => $metrica, 'suma' => round($suma, 6), 'detalle' => $filas];
+        }
+
+        $this->traza->paso('canales', [
+            'orden' => 30,
+            'tipo' => 'agregacion',
+            'titulo' => 'Agregación del elemento',
+            'descripcion' => 'Se calcula el score ponderado por métrica y se toma el máximo.',
+            'formula' => 'Elemento = max_metrica( Σ_canal inherente_canal × distribución_canal,métrica )',
+            'calculo' => $calculo,
+            'salida' => $this->metaElemento($elemento),
+        ]);
+
+        $this->detalleCanales($polizas, $siniestros);
+    }
+
+    private function trazaTransacciones(array $alertas, array $alertasPeriodo, array $alertasImportadas, array $elemento): void
+    {
+        $this->traza->categoria('transacciones', 'Transacciones', $this->metaElemento($elemento));
+
+        $this->traza->paso('transacciones', [
+            'orden' => 10,
+            'tipo' => 'filtro',
+            'titulo' => 'Universo de alertas',
+            'descripcion' => 'Solo las alertas procedentes y vinculadas al periodo entran al cálculo. Las alertas no vinculadas o no procedentes se muestran en el detalle para explicar por qué quedaron fuera.',
+            'fuente' => [
+                'tabla' => 'ebr_alertas',
+                'campos' => ['patron', 'fecha_deteccion', 'procedio', 'no_poliza', 'no_cliente'],
+                'filtros' => ['procedio' => true, 'vinculada' => true],
+            ],
+            'entrada' => ['importadas' => count($alertasImportadas), 'en_periodo' => count($alertasPeriodo), 'vinculadas' => count($alertas)],
+            'formula' => 'Incluida = procedio ∧ vinculada',
+            'calculo' => [
+                ['concepto' => 'Alertas importadas', 'valor' => count($alertasImportadas)],
+                ['concepto' => 'Alertas en periodo', 'valor' => count($alertasPeriodo)],
+                ['concepto' => 'Alertas vinculadas', 'valor' => count($alertas)],
+                ['concepto' => 'Alertas procedentes vinculadas', 'valor' => count(array_filter($alertas, fn ($a) => (bool) ($a['procedio'] ?? false)))],
+            ],
+            'salida' => $elemento['totales'],
+        ]);
+
+        foreach ($elemento['indicadores'] as $indicador) {
+            $this->traza->paso('transacciones', [
+                'orden' => 20,
+                'tipo' => 'score',
+                'titulo' => "Indicador {$indicador['codigo']} · {$indicador['nombre']}",
+                'descripcion' => 'Se filtran las alertas procedentes cuyo patrón coincide. Se calculan contratos, clientes, operaciones y monto; el impacto es el máximo de esas métricas dividido entre el denominador, acotado a 100%.',
+                'fuente' => ['tabla' => 'ebr_alertas', 'campos' => ['patron', 'no_poliza', 'no_cliente', 'num_operaciones', 'monto']],
+                'entrada' => ['patrones' => $indicador['patrones'] ?? [$indicador['patron']]],
+                'formula' => 'Impacto = min(1, max(contratos, clientes, operaciones, monto) / denominador); Score = min(5, puntaje × impacto)',
+                'calculo' => [
+                    ['concepto' => 'Alertas del patrón', 'valor' => $indicador['alertas']],
+                    ['concepto' => 'Contratos únicos', 'valor' => $indicador['contratos']],
+                    ['concepto' => 'Clientes únicos', 'valor' => $indicador['clientes']],
+                    ['concepto' => 'Operaciones', 'valor' => $indicador['operaciones']],
+                    ['concepto' => 'Monto MXN', 'valor' => $indicador['monto']],
+                    ['concepto' => 'Métricas', 'valor' => $indicador['metricas']],
+                    ['concepto' => 'Impacto', 'valor' => $indicador['impacto']],
+                    ['concepto' => 'Puntaje', 'valor' => $indicador['puntaje']],
+                    ['concepto' => 'Score', 'valor' => $indicador['inherente']],
+                ],
+                'salida' => [
+                    'inherente' => $indicador['inherente'],
+                    'nivel' => $indicador['nivel'],
+                    'residual' => $indicador['residual'],
+                ],
+                'parametros' => ['denominador_alertas' => $this->config['transacciones']['denominador_alertas']],
+            ]);
+        }
+
+        $this->traza->paso('transacciones', [
+            'orden' => 60,
+            'tipo' => 'agregacion',
+            'titulo' => 'Suma y límite del elemento',
+            'descripcion' => 'Los scores de los cuatro indicadores se suman y se acotan a 5.',
+            'formula' => 'Elemento = min(5, Σ score_indicador)',
+            'calculo' => array_map(fn ($i) => ['indicador' => $i['codigo'], 'score' => $i['inherente']], $elemento['indicadores']),
+            'salida' => $this->metaElemento($elemento),
+            'parametros' => ['puntajes' => array_column($this->config['transacciones']['indicadores'], 'puntaje', 'codigo')],
+        ]);
+
+        $this->detalleTransacciones($alertas, $alertasPeriodo, $alertasImportadas);
+    }
+
+    private function trazaMitigantes(array $mitigantes): void
+    {
+        $this->traza->categoria('mitigantes', 'Mitigantes', [
+            'total_entidad' => $this->efectoMitigante($mitigantes, 'entidad'),
+        ]);
+
+        $this->traza->paso('mitigantes', [
+            'orden' => 10,
+            'tipo' => 'entrada',
+            'titulo' => 'Catálogo de mitigantes',
+            'descripcion' => 'Cada mitigante tiene un alcance, un porcentaje máximo y un nivel de efectividad. El efecto es el producto de ambos.',
+            'fuente' => ['tabla' => 'ebr_parametros.mitigantes', 'campos' => ['id', 'nombre', 'scope', 'max', 'nivel']],
+            'formula' => 'Efecto = máximo × efectividad(nivel)',
+            'calculo' => $mitigantes,
+            'salida' => ['total' => count($mitigantes)],
+            'parametros' => ['niveles_efectividad' => $this->config['niveles_efectividad']],
+        ]);
+
+        $porScope = [];
+        foreach ($mitigantes as $mitigante) {
+            $scope = $mitigante['scope'] ?? 'sin_scope';
+            $porScope[$scope] = ($porScope[$scope] ?? 0) + (float) $mitigante['efecto'];
+        }
+
+        $this->traza->paso('mitigantes', [
+            'orden' => 20,
+            'tipo' => 'mitigante',
+            'titulo' => 'Efecto por alcance',
+            'descripcion' => 'Los efectos del mismo alcance se suman y se acotan a 100%. El alcance entidad se aplica al resultado institucional; los demás se aplican al indicador o elemento correspondiente.',
+            'formula' => 'Efecto_scope = min(1, Σ efectos del scope)',
+            'calculo' => array_map(fn ($scope, $efecto) => ['scope' => $scope, 'efecto' => round($efecto, 6), 'efecto_acotado' => round(min(1, max(0, $efecto)), 6)], array_keys($porScope), $porScope),
+            'salida' => [
+                'producto_1_2' => $this->efectoMitigante($mitigantes, 'producto_1_2'),
+                'cliente_actividad' => $this->efectoMitigante($mitigantes, 'cliente_actividad'),
+                'cliente_elemento' => $this->efectoMitigante($mitigantes, 'cliente_elemento'),
+                'entidad' => $this->efectoMitigante($mitigantes, 'entidad'),
+            ],
+        ]);
+
+        $this->detalleMitigantes($mitigantes);
+    }
+
+    private function trazaInstitucion(array $institucion): void
+    {
+        $this->traza->categoria('institucion', 'Institución', [
+            'inherente' => $institucion['inherente'] ?? null,
+            'residual' => $institucion['residual'] ?? null,
+            'residual_final' => $institucion['residual_final'] ?? null,
+            'nivel' => $institucion['nivel'] ?? null,
+        ]);
+
+        $this->traza->paso('institucion', [
+            'orden' => 10,
+            'tipo' => 'agregacion',
+            'titulo' => 'Consolidado de los cinco elementos',
+            'descripcion' => 'Cada elemento se multiplica por su peso institucional. La suma de pesos debe ser 1.',
+            'fuente' => ['tabla' => 'resultados de los cinco elementos', 'campos' => ['inherente', 'residual', 'peso']],
+            'formula' => 'Inherente = Σ(peso_elemento × inherente_elemento); Residual = Σ(peso_elemento × residual_elemento)',
+            'calculo' => $institucion['detalle'],
+            'salida' => [
+                'inherente' => $institucion['inherente'],
+                'residual' => $institucion['residual'],
+                'nivel_inherente' => $institucion['nivel_inherente'],
+                'nivel_residual' => $institucion['nivel_residual'],
+            ],
+            'parametros' => ['pesos' => $this->config['institucion']['pesos']],
+        ]);
+
+        $this->traza->paso('institucion', [
+            'orden' => 20,
+            'tipo' => 'mitigante',
+            'titulo' => 'Mitigante de entidad y resultado final',
+            'descripcion' => 'El mitigante de entidad reduce el riesgo residual consolidado. El resultado final se acota a cero y se clasifica con la escala de niveles.',
+            'formula' => 'Residual final = max(0, Residual × (1 − mitigante_entidad)); Nivel = escala(Residual final)',
+            'calculo' => [
+                ['concepto' => 'Residual consolidado', 'valor' => $institucion['residual']],
+                ['concepto' => 'Mitigante entidad', 'valor' => $institucion['mitigante_entidad']],
+                ['concepto' => 'Residual final', 'valor' => $institucion['residual_final']],
+                ['concepto' => 'Nivel', 'valor' => $institucion['nivel']],
+            ],
+            'salida' => [
+                'residual_final' => $institucion['residual_final'],
+                'nivel' => $institucion['nivel'],
+            ],
+            'parametros' => ['escala' => $this->config['escala']],
+        ]);
+
+        $this->traza->detalle('institucion', ['clave', 'elemento', 'peso', 'inherente', 'nivel', 'residual', 'nivel_residual'], $institucion['detalle'] ?? []);
+    }
+
+    private function metaElemento(array $elemento): array
+    {
+        return [
+            'inherente' => $elemento['inherente'] ?? null,
+            'nivel' => $elemento['nivel'] ?? null,
+            'residual' => $elemento['residual'] ?? null,
+            'nivel_residual' => $elemento['nivel_residual'] ?? null,
+            'mitigante' => $elemento['mitigante'] ?? 0,
+        ];
+    }
+
+    private function conteosEdadPersonasFisicas(array $polizas, array $siniestros): array
+    {
+        $polizasTipo = array_filter($polizas, fn ($p) => ($p['tipo_persona'] ?? '') === 'Persona Física');
+        $siniestrosTipo = array_filter($siniestros, fn ($s) => ($s['tipo_persona'] ?? '') === 'Persona Física');
+
+        return $this->conteosBucketCliente(
+            array_values($polizasTipo),
+            array_values($siniestrosTipo),
+            $this->config['clientes']['pf'],
+            'edad'
+        );
+    }
+
+    private function conteosBucketCliente(array $polizas, array $siniestros, array $cfg, string $clave): array
+    {
+        $indicador = collect($cfg['indicadores'])->firstWhere('clave', $clave);
+        $totalBuckets = count($indicador['escala'] ?? []);
+
+        $conteos = [];
+        for ($indice = 0; $indice < $totalBuckets; $indice++) {
+            $conteos[$indice] = [
+                'clientes' => [],
+                'ops_in' => 0,
+                'ops_out' => 0,
+                'monto_in' => 0.0,
+                'monto_out' => 0.0,
+            ];
+        }
+
+        foreach ($polizas as $poliza) {
+            $indice = $this->indicesCliente($poliza)[$clave] ?? max(0, $totalBuckets - 1);
+            $cliente = (string) ($poliza['no_cliente'] ?? $poliza['no_poliza'] ?? '');
+            $conteos[$indice]['clientes'][$cliente] = true;
+            $conteos[$indice]['ops_in'] += (int) ($poliza['num_operaciones_entrada'] ?? 1);
+            $conteos[$indice]['monto_in'] += $this->montoMxn($poliza, 'prima_total');
+        }
+
+        foreach ($siniestros as $siniestro) {
+            $indice = $this->indicesCliente($siniestro)[$clave] ?? max(0, $totalBuckets - 1);
+            $conteos[$indice]['ops_out'] += (int) ($siniestro['num_operaciones_salida'] ?? 1);
+            $conteos[$indice]['monto_out'] += $this->montoMxn($siniestro, 'monto_pagado');
+        }
+
+        return $conteos;
+    }
+
+    private function filasBuckets(array $indicador, array $metricas, array $conteos): array
+    {
+        $filas = [];
+
+        foreach ($indicador['buckets'] as $indice => $bucket) {
+            $conteo = $conteos[$indice] ?? [];
+            $clientes = count($conteo['clientes'] ?? []);
+
+            $filas[] = [
+                'rango' => $bucket['etiqueta'],
+                'puntaje' => $bucket['puntaje'],
+                'clientes_pct' => $this->dividir($clientes, (float) ($metricas['clientes'] ?? 0)),
+                'clientes_conteo' => $clientes,
+                'ops_in_pct' => $this->dividir((float) ($conteo['ops_in'] ?? 0), (float) ($metricas['ops_in'] ?? 0)),
+                'ops_in_conteo' => (int) ($conteo['ops_in'] ?? 0),
+                'ops_out_pct' => $this->dividir((float) ($conteo['ops_out'] ?? 0), (float) ($metricas['ops_out'] ?? 0)),
+                'ops_out_conteo' => (int) ($conteo['ops_out'] ?? 0),
+                'monto_in_pct' => $this->dividir((float) ($conteo['monto_in'] ?? 0), (float) ($metricas['monto_in'] ?? 0)),
+                'monto_in_conteo' => round((float) ($conteo['monto_in'] ?? 0), 2),
+                'monto_out_pct' => $this->dividir((float) ($conteo['monto_out'] ?? 0), (float) ($metricas['monto_out'] ?? 0)),
+                'monto_out_conteo' => round((float) ($conteo['monto_out'] ?? 0), 2),
+            ];
+        }
+
+        return $filas;
+    }
+
+    private function muestraClientes(array $polizas, array $siniestros): array
+    {
+        $filas = [];
+        foreach ($polizas as $poliza) {
+            $indices = $this->indicesCliente($poliza);
+            $tipo = $poliza['tipo_persona'] ?? 'Persona Física';
+            $cfg = $tipo === 'Persona Moral' ? $this->config['clientes']['pm'] : $this->config['clientes']['pf'];
+            $filas[] = [
+                'no_cliente' => $poliza['no_cliente'] ?? null,
+                'tipo_persona' => $tipo,
+                'edad' => $poliza['edad'] ?? null,
+                'rango_edad' => $tipo === 'Persona Física' ? $this->etiquetaCliente($cfg, 'edad', $indices['edad'] ?? null) : '',
+                'rango_antiguedad' => $tipo === 'Persona Moral' ? $this->etiquetaCliente($cfg, 'antiguedad', $indices['antiguedad'] ?? null) : '',
+                'rango_duracion' => $this->etiquetaCliente($cfg, 'duracion', $indices['duracion'] ?? null),
+                'rango_domicilio' => $this->etiquetaCliente($cfg, 'domicilio', $indices['domicilio'] ?? null),
+                'rango_actividad' => $this->etiquetaCliente($cfg, 'actividad', $indices['actividad'] ?? null),
+                'rango_listas' => $this->etiquetaCliente($cfg, 'listas', $indices['listas'] ?? null),
+            ];
+        }
+
+        return array_slice($filas, 0, 25);
+    }
+
+    private function muestraPaises(array $polizas, array $siniestros): array
+    {
+        $filas = [];
+        foreach (array_merge($polizas, $siniestros) as $fila) {
+            $pais = $this->paisNombre($fila['pais_nacionalidad'] ?? 'México');
+            $estado = $this->estadoNombre($fila['estado'] ?? '');
+            $catalogo = $this->estados[$estado] ?? null;
+            $filas[] = [
+                'origen' => isset($fila['no_siniestro']) ? 'Siniestro' : 'Póliza',
+                'no_poliza' => $fila['no_poliza'] ?? null,
+                'pais' => $pais,
+                'pais_score' => $this->scorePais($pais),
+                'estado' => $estado,
+                'score_paz' => $catalogo['score_paz'] ?? 3,
+                'score_frontera' => $catalogo['score_frontera'] ?? 3,
+            ];
+        }
+
+        return array_slice($filas, 0, 25);
+    }
+
+    private function muestraCanales(array $polizas, array $siniestros): array
+    {
+        $filas = [];
+        foreach (array_merge($polizas, $siniestros) as $fila) {
+            $filas[] = [
+                'origen' => isset($fila['no_siniestro']) ? 'Siniestro' : 'Póliza',
+                'no_poliza' => $fila['no_poliza'] ?? null,
+                'agente' => $fila['agente'] ?? null,
+                'canal_importado' => $fila['canal'] ?? null,
+                'canal_asignado' => $this->canalNormalizado($fila),
+            ];
+        }
+
+        return array_slice($filas, 0, 25);
+    }
+
+    private function etiquetaCliente(array $cfg, string $clave, ?int $indice): string
+    {
+        if ($indice === null) {
+            return 'No definido';
+        }
+
+        return $cfg['etiquetas'][$clave][$indice] ?? ('Escala '.($indice + 1));
+    }
+
+    private function detalleProductos(array $polizas, array $siniestros): void
+    {
+        $filas = [];
+        foreach ($polizas as $poliza) {
+            $filas[] = [
+                'origen' => 'Póliza',
+                'row_hash' => $poliza['row_hash'] ?? null,
+                'no_poliza' => $poliza['no_poliza'] ?? null,
+                'id_operacion' => $poliza['id_operacion'] ?? null,
+                'no_cliente' => $poliza['no_cliente'] ?? null,
+                'producto' => $poliza['producto'] ?? null,
+                'ramo' => $poliza['ramo'] ?? null,
+                'grupo_asignado' => $this->grupoProducto($poliza),
+                'ops_in' => (int) ($poliza['num_operaciones_entrada'] ?? 1),
+                'monto_in_mxn' => round($this->montoMxn($poliza, 'prima_total'), 2),
+                'ops_out' => 0,
+                'monto_out_mxn' => 0,
+                'fecha' => $poliza['fecha_emision'] ?? null,
+            ];
+        }
+        foreach ($siniestros as $siniestro) {
+            $grupo = $siniestro['grupo_producto'] ?? 'Otro';
+            if (! in_array($grupo, $this->config['productos']['grupos'], true)) {
+                $grupo = 'Otro';
+            }
+            $filas[] = [
+                'origen' => 'Siniestro',
+                'row_hash' => $siniestro['row_hash'] ?? null,
+                'no_poliza' => $siniestro['no_poliza'] ?? null,
+                'id_operacion' => $siniestro['id_operacion'] ?? null,
+                'no_cliente' => $siniestro['no_cliente'] ?? null,
+                'producto' => $siniestro['producto'] ?? null,
+                'ramo' => $siniestro['ramo'] ?? null,
+                'grupo_asignado' => $grupo,
+                'ops_in' => 0,
+                'monto_in_mxn' => 0,
+                'ops_out' => (int) ($siniestro['num_operaciones_salida'] ?? 1),
+                'monto_out_mxn' => round($this->montoMxn($siniestro, 'monto_pagado'), 2),
+                'fecha' => $siniestro['fecha_pago'] ?? null,
+            ];
+        }
+
+        $this->traza->detalle('productos', [
+            'origen', 'row_hash', 'no_poliza', 'id_operacion', 'no_cliente', 'producto', 'ramo', 'grupo_asignado',
+            'ops_in', 'monto_in_mxn', 'ops_out', 'monto_out_mxn', 'fecha',
+        ], $filas);
+    }
+
+    private function detalleClientes(array $polizas, array $siniestros): void
+    {
+        $filas = [];
+        $columnas = [
+            'origen', 'row_hash', 'no_poliza', 'id_operacion', 'no_cliente', 'tipo_persona', 'edad', 'rango_edad',
+            'antiguedad_empresa_anios', 'rango_antiguedad', 'antiguedad_relacion_anios', 'rango_duracion',
+            'estado', 'rango_domicilio', 'actividad_nivel_riesgo', 'rango_actividad', 'categoria_pld', 'rango_listas',
+            'canal', 'grupo_producto', 'ops_in', 'monto_in_mxn', 'ops_out', 'monto_out_mxn',
+        ];
+
+        foreach (array_merge($polizas, $siniestros) as $fila) {
+            $tipo = $fila['tipo_persona'] ?? 'Persona Física';
+            $cfg = $tipo === 'Persona Moral' ? $this->config['clientes']['pm'] : $this->config['clientes']['pf'];
+            $indices = $this->indicesCliente($fila);
+            $esSiniestro = isset($fila['no_siniestro']);
+
+            $filas[] = [
+                'origen' => $esSiniestro ? 'Siniestro' : 'Póliza',
+                'row_hash' => $fila['row_hash'] ?? null,
+                'no_poliza' => $fila['no_poliza'] ?? null,
+                'id_operacion' => $fila['id_operacion'] ?? null,
+                'no_cliente' => $fila['no_cliente'] ?? null,
+                'tipo_persona' => $tipo,
+                'edad' => $fila['edad'] ?? null,
+                'rango_edad' => $tipo === 'Persona Física' ? $this->etiquetaCliente($cfg, 'edad', $indices['edad'] ?? null) : '',
+                'antiguedad_empresa_anios' => $fila['antiguedad_empresa_anios'] ?? null,
+                'rango_antiguedad' => $tipo === 'Persona Moral' ? $this->etiquetaCliente($cfg, 'antiguedad', $indices['antiguedad'] ?? null) : '',
+                'antiguedad_relacion_anios' => $fila['antiguedad_relacion_anios'] ?? null,
+                'rango_duracion' => $this->etiquetaCliente($cfg, 'duracion', $indices['duracion'] ?? null),
+                'estado' => $fila['estado'] ?? null,
+                'rango_domicilio' => $this->etiquetaCliente($cfg, 'domicilio', $indices['domicilio'] ?? null),
+                'actividad_nivel_riesgo' => $fila['actividad_nivel_riesgo'] ?? null,
+                'rango_actividad' => $this->etiquetaCliente($cfg, 'actividad', $indices['actividad'] ?? null),
+                'categoria_pld' => $fila['categoria_pld'] ?? null,
+                'rango_listas' => $this->etiquetaCliente($cfg, 'listas', $indices['listas'] ?? null),
+                'canal' => $fila['canal'] ?? null,
+                'grupo_producto' => $fila['grupo_producto'] ?? null,
+                'ops_in' => $esSiniestro ? 0 : (int) ($fila['num_operaciones_entrada'] ?? 1),
+                'monto_in_mxn' => $esSiniestro ? 0 : round($this->montoMxn($fila, 'prima_total'), 2),
+                'ops_out' => $esSiniestro ? (int) ($fila['num_operaciones_salida'] ?? 1) : 0,
+                'monto_out_mxn' => $esSiniestro ? round($this->montoMxn($fila, 'monto_pagado'), 2) : 0,
+            ];
+        }
+
+        $this->traza->detalle('clientes', $columnas, $filas);
+    }
+
+    private function detallePaises(array $polizas, array $siniestros): void
+    {
+        $filas = [];
+        foreach (array_merge($polizas, $siniestros) as $fila) {
+            $pais = $this->paisNombre($fila['pais_nacionalidad'] ?? 'México');
+            $estado = $this->estadoNombre($fila['estado'] ?? '');
+            $catalogo = $this->estados[$estado] ?? null;
+            $esSiniestro = isset($fila['no_siniestro']);
+
+            $filas[] = [
+                'origen' => $esSiniestro ? 'Siniestro' : 'Póliza',
+                'row_hash' => $fila['row_hash'] ?? null,
+                'no_poliza' => $fila['no_poliza'] ?? null,
+                'no_cliente' => $fila['no_cliente'] ?? null,
+                'pais_importado' => $fila['pais_nacionalidad'] ?? null,
+                'pais_normalizado' => $pais,
+                'pais_score' => $this->scorePais($pais),
+                'estado_importado' => $fila['estado'] ?? null,
+                'estado_normalizado' => $estado,
+                'score_paz' => $catalogo['score_paz'] ?? 3,
+                'score_frontera' => $catalogo['score_frontera'] ?? 3,
+                'score_estado' => $catalogo ? round(((float) $catalogo['score_paz'] * 0.6) + ((float) $catalogo['score_frontera'] * 0.4), 6) : 3,
+                'ops_in' => $esSiniestro ? 0 : (int) ($fila['num_operaciones_entrada'] ?? 1),
+                'monto_in_mxn' => $esSiniestro ? 0 : round($this->montoMxn($fila, 'prima_total'), 2),
+                'ops_out' => $esSiniestro ? (int) ($fila['num_operaciones_salida'] ?? 1) : 0,
+                'monto_out_mxn' => $esSiniestro ? round($this->montoMxn($fila, 'monto_pagado'), 2) : 0,
+            ];
+        }
+
+        $this->traza->detalle('paises', [
+            'origen', 'row_hash', 'no_poliza', 'no_cliente', 'pais_importado', 'pais_normalizado', 'pais_score',
+            'estado_importado', 'estado_normalizado', 'score_paz', 'score_frontera', 'score_estado',
+            'ops_in', 'monto_in_mxn', 'ops_out', 'monto_out_mxn',
+        ], $filas);
+    }
+
+    private function detalleCanales(array $polizas, array $siniestros): void
+    {
+        $filas = [];
+        foreach (array_merge($polizas, $siniestros) as $fila) {
+            $esSiniestro = isset($fila['no_siniestro']);
+            $filas[] = [
+                'origen' => $esSiniestro ? 'Siniestro' : 'Póliza',
+                'row_hash' => $fila['row_hash'] ?? null,
+                'no_poliza' => $fila['no_poliza'] ?? null,
+                'no_cliente' => $fila['no_cliente'] ?? null,
+                'agente' => $fila['agente'] ?? null,
+                'canal_importado' => $fila['canal'] ?? null,
+                'canal_asignado' => $this->canalNormalizado($fila),
+                'ops_in' => $esSiniestro ? 0 : (int) ($fila['num_operaciones_entrada'] ?? 1),
+                'monto_in_mxn' => $esSiniestro ? 0 : round($this->montoMxn($fila, 'prima_total'), 2),
+                'ops_out' => $esSiniestro ? (int) ($fila['num_operaciones_salida'] ?? 1) : 0,
+                'monto_out_mxn' => $esSiniestro ? round($this->montoMxn($fila, 'monto_pagado'), 2) : 0,
+            ];
+        }
+
+        $this->traza->detalle('canales', [
+            'origen', 'row_hash', 'no_poliza', 'no_cliente', 'agente', 'canal_importado', 'canal_asignado',
+            'ops_in', 'monto_in_mxn', 'ops_out', 'monto_out_mxn',
+        ], $filas);
+    }
+
+    private function detalleTransacciones(array $alertas, array $alertasPeriodo, array $alertasImportadas): void
+    {
+        $vinculadas = [];
+        foreach ($alertas as $alerta) {
+            $vinculadas[(string) ($alerta['id'] ?? '')] = $alerta;
+        }
+        $enPeriodo = [];
+        foreach ($alertasPeriodo as $alerta) {
+            $enPeriodo[(string) ($alerta['id'] ?? '')] = $alerta;
+        }
+
+        $filas = [];
+        foreach ($alertasImportadas as $alerta) {
+            $id = (string) ($alerta['id'] ?? '');
+            $vinculada = isset($vinculadas[$id]);
+            $periodo = isset($enPeriodo[$id]);
+            $procedio = filter_var($alerta['procedio'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            $incluida = $vinculada && $procedio;
+            $motivo = $incluida
+                ? ($periodo ? 'Incluida' : 'Incluida (vinculada; fuera del periodo)')
+                : (! $periodo ? 'Fuera del periodo' : (! $vinculada ? 'Sin póliza o cliente vinculado' : 'No procedente'));
+
+            $filas[] = [
+                'id' => $alerta['id'] ?? null,
+                'row_hash' => $alerta['row_hash'] ?? null,
+                'patron' => $alerta['patron'] ?? null,
+                'no_poliza' => $alerta['no_poliza'] ?? null,
+                'no_cliente' => $alerta['no_cliente'] ?? null,
+                'fecha_deteccion' => $alerta['fecha_deteccion'] ?? null,
+                'monto' => $alerta['monto'] ?? null,
+                'num_operaciones' => $alerta['num_operaciones'] ?? null,
+                'procedio' => $procedio,
+                'en_periodo' => $periodo,
+                'vinculada' => $vinculada,
+                'incluida' => $incluida,
+                'motivo' => $motivo,
+            ];
+        }
+
+        $this->traza->detalle('transacciones', [
+            'id', 'row_hash', 'patron', 'no_poliza', 'no_cliente', 'fecha_deteccion', 'monto', 'num_operaciones',
+            'procedio', 'en_periodo', 'vinculada', 'incluida', 'motivo',
+        ], $filas);
+    }
+
+    private function detalleMitigantes(array $mitigantes): void
+    {
+        $this->traza->detalle('mitigantes', [
+            'id', 'nombre', 'scope', 'max', 'nivel', 'efectividad', 'efecto',
+        ], $mitigantes);
     }
 
     private function clientesUnicos(array $polizas): array

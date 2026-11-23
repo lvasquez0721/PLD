@@ -311,7 +311,7 @@ const pasos = [
         numero: 4,
         titulo: 'Mitigantes',
         detalle:
-            'Se aplican los mitigantes fijos de la metodología 2025: 20%, 10% y 35%.',
+            'Se aplican los mitigantes configurados. Valores de referencia 2025: 20%, 10% y 35%.',
     },
     {
         numero: 5,
@@ -681,8 +681,8 @@ const glosario = [
             </div>
             <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">
                 El efecto de cada control es el máximo porcentaje de reducción
-                multiplicado por su nivel de efectividad fijo de la metodología
-                2025.
+                multiplicado por su nivel de efectividad. Los valores de
+                referencia 2025 son editables desde Parámetros.
             </p>
             <div class="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                 <div

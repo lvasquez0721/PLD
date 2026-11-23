@@ -28,5 +28,6 @@ class DatabaseSeeder extends Seeder
         $this->call(SistemaOrigenSeeder::class);
         $this->call(TipoMonedaSeeder::class);
         $this->call(FormaPagoSeeder::class);
+        $this->call(EbrParametrosSeeder::class);
     }
 }

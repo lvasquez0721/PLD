@@ -16,8 +16,11 @@ class ExportadorEbr
         $spreadsheet->removeSheetByIndex(0);
 
         $this->hojaResumen($spreadsheet, $ejercicio, $resultados);
+        $this->hojaParametros($spreadsheet, $ejercicio);
+        $this->hojaTrazabilidad($spreadsheet, $ejercicio);
         $this->hojaProductos($spreadsheet, $resultados);
         $this->hojaClientes($spreadsheet, $resultados);
+        $this->hojaClientesEdad($spreadsheet, $ejercicio, $resultados);
         $this->hojaGeografia($spreadsheet, $resultados);
         $this->hojaCanales($spreadsheet, $resultados);
         $this->hojaTransacciones($spreadsheet, $resultados);
@@ -67,6 +70,71 @@ class ExportadorEbr
         }
     }
 
+    private function hojaParametros(Spreadsheet $spreadsheet, EbrEjercicio $ejercicio): void
+    {
+        $sheet = $spreadsheet->createSheet()->setTitle('Parámetros');
+        $this->titulo($sheet, 'A1:C1', 'Parámetros de la metodología usados en el cálculo');
+        $sheet->fromArray([['Parámetro', 'Valor', 'Origen']], null, 'A3');
+
+        $parametros = $ejercicio->parametros
+            ?? app(ParametrosEbr::class)->resolver($ejercicio);
+        $filas = [];
+        $this->aplanarParametros($parametros, '', $filas);
+
+        $row = 4;
+        foreach ($filas as $fila) {
+            $sheet->fromArray([[$fila['clave'], $fila['valor'], 'Snapshot del ejercicio']], null, 'A'.$row);
+            $row++;
+        }
+
+        $this->formatoTabla($sheet, 'A3:C'.max(3, $row - 1));
+        $this->autosize($sheet, 'A', 'C');
+    }
+
+    private function hojaTrazabilidad(Spreadsheet $spreadsheet, EbrEjercicio $ejercicio): void
+    {
+        $sheet = $spreadsheet->createSheet()->setTitle('Trazabilidad');
+        $this->titulo($sheet, 'A1:E1', 'Trazabilidad del cálculo');
+        $sheet->fromArray([['Categoría', 'Paso', 'Título', 'Fórmula', 'Descripción']], null, 'A3');
+
+        $trazas = $ejercicio->trazas()
+            ->orderByDesc('id')
+            ->get()
+            ->unique('categoria');
+
+        $row = 4;
+        foreach ($trazas as $traza) {
+            foreach (($traza->contenido['pasos'] ?? []) as $paso) {
+                $sheet->fromArray([[
+                    $traza->contenido['titulo'] ?? $traza->categoria,
+                    $paso['orden'] ?? '',
+                    $paso['titulo'] ?? '',
+                    $paso['formula'] ?? '',
+                    $paso['descripcion'] ?? '',
+                ]], null, 'A'.$row);
+                $row++;
+            }
+        }
+
+        $this->formatoTabla($sheet, 'A3:E'.max(3, $row - 1));
+        $this->autosize($sheet, 'A', 'E');
+    }
+
+    private function aplanarParametros(array $valores, string $prefijo, array &$filas): void
+    {
+        foreach ($valores as $clave => $valor) {
+            $ruta = $prefijo === '' ? (string) $clave : "{$prefijo}.{$clave}";
+
+            if (is_array($valor)) {
+                $this->aplanarParametros($valor, $ruta, $filas);
+
+                continue;
+            }
+
+            $filas[] = ['clave' => $ruta, 'valor' => $valor];
+        }
+    }
+
     private function hojaProductos(Spreadsheet $spreadsheet, array $r): void
     {
         $sheet = $spreadsheet->createSheet()->setTitle('Productos y Servicios');
@@ -101,6 +169,81 @@ class ExportadorEbr
         }
         $this->formatoTabla($sheet, 'A3:H'.max(3, $fila - 1));
         $this->autosize($sheet, 'A', 'H');
+    }
+
+    private function hojaClientesEdad(Spreadsheet $spreadsheet, EbrEjercicio $ejercicio, array $r): void
+    {
+        $sheet = $spreadsheet->createSheet()->setTitle('Clientes por edad');
+        $this->titulo($sheet, 'A1:G1', 'Personas Físicas - Clientes por rango de edad');
+        $sheet->fromArray([[
+            'Rangos',
+            'Número de Clientes y Usuarios',
+            'Número de operaciones Entrada',
+            'Número de operaciones salida',
+            '% de Clientes y Usuarios',
+            '% operaciones Entrada',
+            '% operaciones salida',
+        ]], null, 'A3');
+
+        $traza = $ejercicio->trazas()
+            ->where('categoria', 'clientes')
+            ->orderByDesc('id')
+            ->first();
+
+        $paso = collect($traza?->contenido['pasos'] ?? [])
+            ->first(fn ($p) => str_contains((string) ($p['titulo'] ?? ''), 'Tabla de rangos de edad'));
+
+        $filas = $paso['calculo'] ?? [];
+
+        if ($filas === []) {
+            $clientes = $r['elementos']['clientes']['pf'] ?? [];
+            $edad = collect($clientes['indicadores'] ?? [])->firstWhere('clave', 'edad');
+            $metricas = $clientes['metricas'] ?? [];
+
+            foreach ($edad['buckets'] ?? [] as $bucket) {
+                $distribuciones = $bucket['distribuciones'] ?? [];
+                $filas[] = [
+                    'rango' => $bucket['etiqueta'] ?? '',
+                    'clientes' => (int) round((float) ($distribuciones['clientes'] ?? 0) * (float) ($metricas['clientes'] ?? 0)),
+                    'operaciones_entrada' => (int) round((float) ($distribuciones['ops_in'] ?? 0) * (float) ($metricas['ops_in'] ?? 0)),
+                    'operaciones_salida' => (int) round((float) ($distribuciones['ops_out'] ?? 0) * (float) ($metricas['ops_out'] ?? 0)),
+                    'pct_clientes' => (float) ($distribuciones['clientes'] ?? 0),
+                    'pct_operaciones_entrada' => (float) ($distribuciones['ops_in'] ?? 0),
+                    'pct_operaciones_salida' => (float) ($distribuciones['ops_out'] ?? 0),
+                ];
+            }
+
+            $filas[] = [
+                'rango' => 'Total',
+                'clientes' => $metricas['clientes'] ?? 0,
+                'operaciones_entrada' => $metricas['ops_in'] ?? 0,
+                'operaciones_salida' => $metricas['ops_out'] ?? 0,
+                'pct_clientes' => 1,
+                'pct_operaciones_entrada' => 1,
+                'pct_operaciones_salida' => 1,
+            ];
+        }
+
+        $row = 4;
+        foreach ($filas as $fila) {
+            $sheet->fromArray([[
+                $fila['rango'] ?? '',
+                $fila['clientes'] ?? 0,
+                $fila['operaciones_entrada'] ?? 0,
+                $fila['operaciones_salida'] ?? 0,
+                $fila['pct_clientes'] ?? 0,
+                $fila['pct_operaciones_entrada'] ?? 0,
+                $fila['pct_operaciones_salida'] ?? 0,
+            ]], null, 'A'.$row);
+            $row++;
+        }
+
+        if ($row > 4) {
+            $sheet->getStyle('E4:G'.($row - 1))->getNumberFormat()->setFormatCode('0.00%');
+        }
+
+        $this->formatoTabla($sheet, 'A3:G'.max(3, $row - 1));
+        $this->autosize($sheet, 'A', 'G');
     }
 
     private function hojaGeografia(Spreadsheet $spreadsheet, array $r): void
@@ -181,8 +324,10 @@ class ExportadorEbr
         $sheet = $spreadsheet->createSheet()->setTitle('Mitigantes');
         $this->titulo($sheet, 'A1:F1', 'Mitigantes');
         $sheet->fromArray([['No.', 'Nombre', 'Alcance', 'Máximo', 'Nivel', 'Efecto']], null, 'A3');
-        $niveles = config('ebr.niveles_efectividad');
-        $mitigantes = collect(config('ebr.mitigantes'))->map(function ($base) use ($niveles) {
+        $parametros = $ejercicio->parametros
+            ?? app(ParametrosEbr::class)->resolver($ejercicio);
+        $niveles = $parametros['niveles_efectividad'] ?? config('ebr.niveles_efectividad');
+        $mitigantes = collect($parametros['mitigantes'] ?? config('ebr.mitigantes'))->map(function ($base) use ($niveles) {
             $nivel = $base['nivel'];
             $efectividad = (float) ($niveles[$nivel] ?? 1);
 

@@ -1,0 +1,17 @@
+1 Entra el ticket
+2 Se le da estatus de recibido
+3 Asignar a alguien del equipo de TI (Jonathan Flores y Leonardo Vazquez son los encargados de asignar los tickets al equipo de TI)
+4 Se da respuesta de "En proceso de atencion"
+
+
+Entran dos variantes en juego:
+	- Puede que el ticket no proceda, la justificacion se pone al cerrarlo (Y se avisa por correo) 
+	- Cuando si proceden, la persona asignada genera el fix, una vez teniendo la solucion, se envia el visto bueno para su aprobación
+	- Para el caso de visto bueno se le envia el correo tambien a los jefes de area, esto se debe poder gestionar en el modulo de colaboradores, de igual forma antes de enviar el visto bueno debe permitir seleccionar las colaboradores a los que se desee enviar el correo con el visto bueno
+	- Se procede a hacer la libracion, una vez hecha, se envia el correo de liberacion, (con las mismas opciones de los correos de vistos buenos, notificando al jede de area y alos démas correos adjuntos)
+	- El encargado de produccion libera los cambios y notifica x correo al que solicito la liberacion 
+	- Una vez finalizado, se confirma la liberacion con el usuario, enviandole un correo de forma similar a los vistos buenos
+
+
+
+Tras 24 horass de inactvidad en un ticket se debe preguntar si se desea archivar el ticket 

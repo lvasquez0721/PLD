@@ -6,6 +6,7 @@ import {
     CalendarRange,
     FileSpreadsheet,
     Plus,
+    Settings2,
     ShieldCheck,
     Trash2,
 } from 'lucide-vue-next';
@@ -114,13 +115,21 @@ function riesgoClase(nivel?: string) {
                         elemento y reporte institucional.
                     </p>
                 </div>
-                <button
-                    v-if="puedeEditar"
-                    class="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
-                    @click="mostrarFormulario = !mostrarFormulario"
-                >
-                    <Plus class="h-4 w-4" /> Nuevo ejercicio
-                </button>
+                <div class="flex flex-wrap gap-2">
+                    <Link
+                        href="/ebr/parametros"
+                        class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-neutral-700 dark:text-slate-200 dark:hover:bg-neutral-800"
+                    >
+                        <Settings2 class="h-4 w-4" /> Parámetros
+                    </Link>
+                    <button
+                        v-if="puedeEditar"
+                        class="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+                        @click="mostrarFormulario = !mostrarFormulario"
+                    >
+                        <Plus class="h-4 w-4" /> Nuevo ejercicio
+                    </button>
+                </div>
             </div>
 
             <div

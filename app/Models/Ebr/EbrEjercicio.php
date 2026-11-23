@@ -21,6 +21,10 @@ class EbrEjercicio extends Model
         'fecha_fin',
         'estado',
         'version_metodologia',
+        'parametros_version_id',
+        'parametros',
+        'hash_calculo',
+        'requiere_recalculo',
         'mitigantes',
         'resultados',
         'totales',
@@ -37,6 +41,8 @@ class EbrEjercicio extends Model
         'anio' => 'integer',
         'fecha_inicio' => 'date',
         'fecha_fin' => 'date',
+        'parametros' => 'array',
+        'requiere_recalculo' => 'boolean',
         'mitigantes' => 'array',
         'resultados' => 'array',
         'totales' => 'array',
@@ -64,6 +70,16 @@ class EbrEjercicio extends Model
     public function importaciones(): HasMany
     {
         return $this->hasMany(EbrImportacion::class, 'ejercicio_id');
+    }
+
+    public function parametrosVersion(): BelongsTo
+    {
+        return $this->belongsTo(EbrParametro::class, 'parametros_version_id');
+    }
+
+    public function trazas(): HasMany
+    {
+        return $this->hasMany(EbrTraza::class, 'ejercicio_id');
     }
 
     public function importadoPor(): BelongsTo

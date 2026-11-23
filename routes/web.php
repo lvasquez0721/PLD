@@ -11,7 +11,9 @@ use App\Http\Controllers\CorreosController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\Ebr\EbrController;
 use App\Http\Controllers\Ebr\EbrImportacionController;
+use App\Http\Controllers\Ebr\EbrParametrosController;
 use App\Http\Controllers\Ebr\EbrReporteController;
+use App\Http\Controllers\Ebr\EbrTrazaController;
 use App\Http\Controllers\ExportarLayoutController;
 use App\Http\Controllers\ListaNegraController;
 use App\Http\Controllers\ListasUIFController;
@@ -329,10 +331,18 @@ Route::middleware(['auth', 'verified'])->group(function () {
 Route::prefix('ebr')->name('ebr.')->middleware(['auth', 'verified'])->group(function () {
     Route::get('/', [EbrController::class, 'index'])->name('index');
     Route::post('/', [EbrController::class, 'store'])->name('store');
+    Route::get('/parametros', [EbrParametrosController::class, 'index'])->name('parametros.index');
+    Route::post('/parametros', [EbrParametrosController::class, 'store'])->name('parametros.store');
+    Route::put('/parametros/{parametro}', [EbrParametrosController::class, 'update'])->name('parametros.update');
+    Route::post('/parametros/{parametro}/activar', [EbrParametrosController::class, 'activar'])->name('parametros.activar');
     Route::get('/plantillas/{tipo}', [EbrImportacionController::class, 'plantilla'])->name('plantilla');
+    Route::get('/{ejercicio}/traza', [EbrTrazaController::class, 'index'])->name('traza.index');
+    Route::get('/{ejercicio}/traza/export', [EbrTrazaController::class, 'export'])->name('traza.export');
+    Route::get('/{ejercicio}/traza/{categoria}/detalle', [EbrTrazaController::class, 'detalle'])->name('traza.detalle');
     Route::get('/{ejercicio}', [EbrController::class, 'show'])->name('show');
     Route::put('/{ejercicio}/observaciones', [EbrController::class, 'actualizarObservaciones'])->name('observaciones');
     Route::put('/{ejercicio}/mitigantes', [EbrController::class, 'actualizarMitigantes'])->name('mitigantes');
+    Route::put('/{ejercicio}/parametros', [EbrController::class, 'actualizarParametros'])->name('parametros.actualizar');
     Route::post('/{ejercicio}/importar/{tipo}', [EbrImportacionController::class, 'prevalidar'])->name('importar.prevalidar');
     Route::post('/{ejercicio}/importaciones/{importacion}/confirmar', [EbrImportacionController::class, 'confirmar'])->name('importar.confirmar');
     Route::get('/{ejercicio}/importaciones/{importacion}/errores', [EbrImportacionController::class, 'errores'])->name('importar.errores');
