@@ -20,6 +20,7 @@ class EbrEjercicio extends Model
         'fecha_inicio',
         'fecha_fin',
         'estado',
+        'fuente_datos',
         'version_metodologia',
         'parametros_version_id',
         'parametros',

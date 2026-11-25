@@ -434,6 +434,25 @@ class CalculadoraEbr
             $resultadoTipos[$claveTipo]['distribuciones_tipo'] = $distribuciones;
         }
 
+        // El informe manual 2025 pondera el elemento con las distribuciones
+        // PF/PM del libro 2024 (vínculo externo [2]Clientes).
+        $historico = $this->config['clientes']['distribucion_tipo_2024'] ?? null;
+        if ($this->fechaCorte->year === 2025 && is_array($historico)) {
+            $indices = ['pf' => 0, 'pm' => 1];
+            foreach ($resultadoTipos as $claveTipo => &$tipo) {
+                $indice = $indices[$claveTipo] ?? null;
+                if ($indice === null) {
+                    continue;
+                }
+                foreach ($historico as $metrica => $participaciones) {
+                    if (isset($participaciones[$indice])) {
+                        $tipo['distribuciones_tipo'][$metrica] = (float) $participaciones[$indice];
+                    }
+                }
+            }
+            unset($tipo);
+        }
+
         $metricasElemento = array_keys($this->metricasClienteBase());
         $inherenteElemento = 0.0;
         $residualElemento = 0.0;
@@ -485,7 +504,7 @@ class CalculadoraEbr
             $paises[$paisNombre]['monto_in'] += $this->montoMxn($poliza, 'prima_total');
             $paises[$paisNombre]['clientes'][(string) ($poliza['no_cliente'] ?? $poliza['no_poliza'])] = true;
 
-            $estado = $this->estadoNombre($poliza['estado'] ?? '');
+            $estado = $this->estadoNombre($poliza['estado_operacion'] ?? $poliza['estado'] ?? '');
             if (! isset($estados[$estado])) {
                 $estados[$estado] = ['estado' => $estado, 'ops_in' => 0, 'ops_out' => 0, 'monto_in' => 0.0, 'monto_out' => 0.0, 'clientes' => []];
             }
@@ -796,10 +815,20 @@ class CalculadoraEbr
                 $monto += $this->montoMxn($alerta, 'monto');
             }
 
+            $contratosCount = count($contratos);
+            $clientesCount = count($clientes);
+            $operacionesCount = $operaciones;
+
+            if (($this->config['transacciones']['conteo_entidades'] ?? 'distintos') === 'alertas') {
+                $contratosCount = $alertasCount;
+                $clientesCount = $alertasCount;
+                $operacionesCount = $alertasCount;
+            }
+
             $metricas = [
-                'contratos' => $this->dividir(count($contratos), $totalPolizas),
-                'clientes' => $this->dividir(count($clientes), $totalClientes),
-                'operaciones' => $this->dividir($operaciones, $totalOpsIn),
+                'contratos' => $this->dividir($contratosCount, $totalPolizas),
+                'clientes' => $this->dividir($clientesCount, $totalClientes),
+                'operaciones' => $this->dividir($operacionesCount, $totalOpsIn),
                 'monto' => $this->dividir($monto, $totalMontoIn),
             ];
             $impacto = min(1, max($metricas) / (float) $this->config['transacciones']['denominador_alertas']);
@@ -814,9 +843,9 @@ class CalculadoraEbr
                 'patrones' => $patrones,
                 'puntaje' => (float) $indicador['puntaje'],
                 'alertas' => $alertasCount,
-                'contratos' => count($contratos),
-                'clientes' => count($clientes),
-                'operaciones' => $operaciones,
+                'contratos' => $contratosCount,
+                'clientes' => $clientesCount,
+                'operaciones' => $operacionesCount,
                 'monto' => round($monto, 2),
                 'metricas' => $metricas,
                 'impacto' => round($impacto, 6),
@@ -1109,32 +1138,50 @@ class CalculadoraEbr
 
     private function enriquecerSiniestro(array $siniestro, array $polizas): array
     {
-        $siniestro['__incluida'] = false;
+        // Los siniestros pagados en el periodo se incluyen aunque la póliza
+        // original sea de un ejercicio anterior. El Excel manual 2025 incluye
+        // los 421 pagos, no solo los ligados a pólizas emitidas en 2025.
+        $siniestro['__incluida'] = true;
         $poliza = $this->buscarPoliza($siniestro['no_poliza'] ?? '', $polizas);
 
-        if (! $poliza) {
-            return $siniestro;
+        $campos = [
+            'tipo_persona', 'fecha_nacimiento', 'fecha_constitucion', 'fecha_primera_relacion',
+            'edad', 'antiguedad_empresa_anios', 'antiguedad_relacion_anios',
+            'actividad_nivel_riesgo', 'actividad_agrupada', 'categoria_pld', 'lista_riesgo',
+            'pais_nacionalidad',
+        ];
+
+        foreach ($campos as $campo) {
+            if ($this->valorVacio($siniestro[$campo] ?? null)) {
+                $siniestro[$campo] = $poliza[$campo] ?? null;
+            }
         }
 
-        $siniestro['tipo_persona'] = $poliza['tipo_persona'] ?? null;
-        $siniestro['fecha_nacimiento'] = $poliza['fecha_nacimiento'] ?? null;
-        $siniestro['fecha_constitucion'] = $poliza['fecha_constitucion'] ?? null;
-        $siniestro['fecha_primera_relacion'] = $poliza['fecha_primera_relacion'] ?? null;
-        $siniestro['edad'] = $poliza['edad'] ?? null;
-        $siniestro['antiguedad_empresa_anios'] = $poliza['antiguedad_empresa_anios'] ?? null;
-        $siniestro['antiguedad_relacion_anios'] = $poliza['antiguedad_relacion_anios'] ?? null;
-        $siniestro['actividad_nivel_riesgo'] = $poliza['actividad_nivel_riesgo'] ?? null;
-        $siniestro['categoria_pld'] = $poliza['categoria_pld'] ?? null;
-        $siniestro['lista_riesgo'] = $poliza['lista_riesgo'] ?? null;
-        $siniestro['pais_nacionalidad'] = $poliza['pais_nacionalidad'] ?? 'México';
-        $siniestro['estado'] = $siniestro['estado'] ?: ($poliza['estado'] ?? null);
+        if ($this->valorVacio($siniestro['pais_nacionalidad'] ?? null)) {
+            $siniestro['pais_nacionalidad'] = 'México';
+        }
+        if ($this->valorVacio($siniestro['estado'] ?? null)) {
+            $siniestro['estado'] = $poliza['estado'] ?? null;
+        }
+        if ($this->valorVacio($siniestro['estado_operacion'] ?? null)) {
+            $siniestro['estado_operacion'] = $siniestro['estado'] ?? ($poliza['estado_operacion'] ?? null);
+        }
+
         $grupoCsv = $this->grupoProductoValido($siniestro['grupo_producto'] ?? null);
-        $siniestro['grupo_producto'] = $grupoCsv ?? $this->grupoProducto($poliza);
-        $siniestro['canal'] = $siniestro['canal'] ?: ($poliza['canal'] ?? null);
-        $siniestro['no_cliente'] = $poliza['no_cliente'] ?? ($siniestro['no_cliente'] ?? null);
-        $siniestro['__incluida'] = true;
+        $siniestro['grupo_producto'] = $grupoCsv ?? ($poliza ? $this->grupoProducto($poliza) : 'Otro');
+        if ($this->valorVacio($siniestro['canal'] ?? null)) {
+            $siniestro['canal'] = $poliza['canal'] ?? null;
+        }
+        if ($this->valorVacio($siniestro['no_cliente'] ?? null)) {
+            $siniestro['no_cliente'] = $poliza['no_cliente'] ?? null;
+        }
 
         return $siniestro;
+    }
+
+    private function valorVacio(mixed $valor): bool
+    {
+        return $valor === null || $valor === '';
     }
 
     private function normalizarAlerta(array $alerta): array

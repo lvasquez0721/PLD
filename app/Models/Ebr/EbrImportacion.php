@@ -10,7 +10,7 @@ class EbrImportacion extends Model
     protected $table = 'ebr_importaciones';
 
     protected $fillable = [
-        'ejercicio_id', 'tipo', 'nombre_archivo', 'ruta', 'hash', 'total_filas',
+        'ejercicio_id', 'tipo', 'origen', 'nombre_archivo', 'ruta', 'hash', 'total_filas',
         'filas_validas', 'filas_error', 'errores', 'resumen', 'estado', 'usuario_id',
     ];
 

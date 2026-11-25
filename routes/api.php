@@ -1,6 +1,11 @@
 <?php
 
 use App\Http\Controllers\AlertasController;
+use App\Http\Controllers\Api\Sit\SitAlertasController;
+use App\Http\Controllers\Api\Sit\SitClientesController;
+use App\Http\Controllers\Api\Sit\SitLotesController;
+use App\Http\Controllers\Api\Sit\SitOperacionesController;
+use App\Http\Controllers\Api\Sit\SitPagosController;
 use App\Http\Controllers\AuthControllerApi;
 use App\Http\Controllers\CalculoInusualidadPrimaEmitidaController;
 use App\Http\Controllers\ClientesControllerApi;
@@ -30,6 +35,27 @@ Route::get('/user', function (Request $request) {
 })->middleware('auth:sanctum');
 
 Route::post('/login', [AuthControllerApi::class, 'login']);
+
+/*
+|--------------------------------------------------------------------------
+| Sincronización masiva SIT
+|--------------------------------------------------------------------------
+|
+| Endpoints exclusivos para SIT. Requieren token Sanctum con habilidad
+| sit:sync. No sustituyen ni modifican los endpoints existentes de PLD.
+|
+*/
+Route::prefix('sit')->middleware(['auth:sanctum', 'sit.sync', 'throttle:sit-sync'])->group(function () {
+    Route::post('/clientes', [SitClientesController::class, 'store'])->name('sit.clientes.store');
+    Route::post('/operaciones', [SitOperacionesController::class, 'store'])->name('sit.operaciones.store');
+    Route::post('/pagos', [SitPagosController::class, 'store'])->name('sit.pagos.store');
+    Route::post('/alertas', [SitAlertasController::class, 'store'])->name('sit.alertas.store');
+
+    Route::get('/lotes', [SitLotesController::class, 'index'])->name('sit.lotes.index');
+    Route::get('/lotes/{batchId}', [SitLotesController::class, 'show'])->name('sit.lotes.show');
+    Route::get('/lotes/{batchId}/registros', [SitLotesController::class, 'registros'])->name('sit.lotes.registros');
+    Route::get('/lotes/{batchId}/errores', [SitLotesController::class, 'errores'])->name('sit.lotes.errores');
+});
 
 // Rutas de OperacionesController
 Route::post('/insertar/operacion', [OperacionesController::class, 'insertarOperacion'])->middleware('auth:sanctum');

@@ -13,7 +13,7 @@ class EbrPoliza extends Model
         'ejercicio_id', 'no_poliza', 'id_operacion', 'folio_endoso', 'tipo_movimiento', 'no_cliente', 'nombre_cliente', 'tipo_persona',
         'rfc', 'curp', 'fecha_nacimiento', 'fecha_constitucion', 'fecha_primera_relacion',
         'edad', 'antiguedad_empresa_anios', 'antiguedad_relacion_anios',
-        'ocupacion_giro', 'actividad_nivel_riesgo', 'actividad_agrupada', 'estado',
+        'ocupacion_giro', 'actividad_nivel_riesgo', 'actividad_agrupada', 'estado', 'estado_operacion',
         'pais_nacionalidad', 'pais_operacion', 'categoria_pld', 'lista_riesgo',
         'canal', 'agente', 'ramo', 'producto', 'grupo_producto', 'prima_total',
         'moneda', 'tipo_cambio', 'fecha_emision', 'num_operaciones_entrada',

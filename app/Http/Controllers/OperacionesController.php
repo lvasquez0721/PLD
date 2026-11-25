@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\CatFormaPagos;
 use App\Models\CatParametriaPLD;
 use App\Models\Clientes\TbClientes;
+use App\Models\LogOperaciones;
 use App\Models\LogOperacionesPagos;
 use App\Models\TbAlertas;
 use App\Models\TbOperaciones;
@@ -13,14 +14,16 @@ use App\Models\TbOperacionesPagos;
 use App\Models\TbPagosAlertas;
 use App\Models\TbPerfilTransaccional;
 use App\Services\NotificacionCumplimientoService;
+use App\Services\PLD\AlertaOperacionService;
 use App\Services\PLD\AnalisisPagosService;
 use App\Services\PLD\EvaluadorRiesgoCliente;
 use App\Services\PLD\PrimaCancelacionService;
-use App\Services\PLD\ReportesRegulatorios;
 use App\Support\AuditDate;
 use Carbon\Carbon;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class OperacionesController extends Controller
 {
@@ -67,7 +70,7 @@ class OperacionesController extends Controller
 
             try {
                 $validatedData = $request->validate($rules);
-            } catch (\Illuminate\Validation\ValidationException $e) {
+            } catch (ValidationException $e) {
                 // Respondemos normalmente el error de validación si ocurre por otras reglas
                 return response()->json([
                     'codigoError' => 422,
@@ -341,7 +344,7 @@ class OperacionesController extends Controller
                 'primaAplicada' => round((float) $operacion->PrimaTotal, 2),
                 'sumaHistorialPrevia' => $sumaHistorialPrevia,
             ], 201);
-        } catch (\Illuminate\Database\QueryException $e) {
+        } catch (QueryException $e) {
             DB::rollBack();
             // Violación de índice único (race condition) -> mapear a 422 mismo formato, sin introducir 409
             $msg = $e->getMessage();
@@ -501,7 +504,7 @@ class OperacionesController extends Controller
                     'detallePagos.*.folioEndoso' => 'nullable|string|max:50',
                     'detallePagos.*.detalleMontoPagado' => 'required|numeric',
                 ]);
-            } catch (\Illuminate\Validation\ValidationException $e) {
+            } catch (ValidationException $e) {
                 return response()->json([
                     'codigoError' => 422,
                     'error' => 'Error de validación',
@@ -516,7 +519,7 @@ class OperacionesController extends Controller
             }
 
             if (! empty($request->IDFormaPago)) {
-                $formaPago = \App\Models\CatFormaPagos::where('IDFormaPago', $request->IDFormaPago)->first();
+                $formaPago = CatFormaPagos::where('IDFormaPago', $request->IDFormaPago)->first();
                 if (! $formaPago) {
                     return response()->json([
                         'codigoError' => 422,
@@ -700,7 +703,7 @@ class OperacionesController extends Controller
                             'operacion_id' => $idOperacion,
                         ]);
                         // Si ya se generó PPE vía servicio, no duplicar (existe check arriba ya previene)
-                        $yaGeneradoPorServicio = collect($resultadoAnalisis->alertasGenerar)->contains(fn($a) => ($a['patron'] ?? '') === AnalisisPagosService::PATRON_PPE);
+                        $yaGeneradoPorServicio = collect($resultadoAnalisis->alertasGenerar)->contains(fn ($a) => ($a['patron'] ?? '') === AnalisisPagosService::PATRON_PPE);
                         if (! $yaGeneradoPorServicio) {
                             $alertaPPECreada = $this->crearAlerta($operacion, $clientePPE, $alertaDataPPE, $evidenciasPPE, $pagosOperacion, null, $request->IDFormaPago);
                             $alertasConsolidadas[] = $alertaPPECreada;
@@ -750,61 +753,8 @@ class OperacionesController extends Controller
 
     private function crearAlerta($operacion, $cliente, $alertaData, $evidencias, $pagosOperacion = [], $resultadoAnalisis = null, $idFormaPago = null): TbAlertas
     {
-        $nombreCliente = TbAlertas::nombreParaCliente($cliente);
-        $nombreAgente = $operacion->NombreAgente.' '.$operacion->APaternoAgente.' '.$operacion->AMaternoAgente;
-
-        $alerta = new TbAlertas;
-        //
-        $alerta->Folio = null;
-        $alerta->Patron = $alertaData['patron'];
-        $alerta->IDCliente = $cliente?->IDCliente ?? $operacion->IDCliente;
-        $alerta->Cliente = $nombreCliente;
-        $alerta->Poliza = $operacion->FolioPoliza ?? null;
-        // Ambas fechas almacenan la Fecha de emisión de la operación.
-        $fechaEmision = $operacion->FechaEmision ?? $operacion->created_at;
-        $alerta->FechaDeteccion = $fechaEmision;
-        $alerta->IDOperacion = $operacion->IDOperacion;
-        $alerta->HoraDeteccion = now()->format('H:i:s');
-        $alerta->FechaOperacion = $fechaEmision;
-        $alerta->HoraOperacion = now()->format('H:i:s');
-        $alerta->MontoOperacion = $operacion->PrimaTotal;
-        $alerta->RFCAgente = $operacion->RFCAgente ?? null;
-        $alerta->Agente = $nombreAgente ?? null;
-        $alerta->Estatus = $this->determinarEstatusAlerta($alertaData, $operacion);
-        $alerta->Descripcion = $alertaData['descripcion'];
-        $alerta->Razones = $alertaData['razones'];
-        $alerta->Evidencias = '';
-        $alerta->IDReporteOP = null;
-        $formaPagoAlerta = CatFormaPagos::where('IDFormaPago', $idFormaPago ?? $operacion->IDFormaPago)->first();
-        $alerta->InstrumentoMonetario = $formaPagoAlerta->FormaPago ?? null;
-
-        $alerta->save();
-
-        // CORREGIR: El servicio App\Services\PLD\ReportesRegulatorios no existe/carga.
-        // Implementación "dummy": Registrar a Log en vez de llamar al servicio.
-        // Si se requiere lógica adicional "real", puede ser implementada aquí.
-        \Log::info('[crearAlerta] Reporte regulatorio (dummy) invocado.', [
-            'operacion_id' => $operacion->IDOperacion,
-            'cliente_id' => $operacion->IDCliente,
-            'patron' => $alertaData['patron'],
-            'evidencias' => $evidencias,
-            'pagos_operacion_count' => count($pagosOperacion),
-        ]);
-        if ($resultadoAnalisis !== null) {
-            $reportesRegulatoriosService = new ReportesRegulatorios;
-            $reportesRegulatoriosService->insertarReporte($operacion, $cliente, $alerta, $evidencias, $pagosOperacion, $resultadoAnalisis);
-        }
-
-        foreach ($pagosOperacion as $pago) {
-            $formaPagoPago = CatFormaPagos::where('IDFormaPago', $pago->IDFormaPago ?? $idFormaPago ?? $operacion->IDFormaPago)->first();
-            $pagoAlerta = new TbPagosAlertas;
-            $pagoAlerta->IDOperacionPago = $pago->IDOperacionPago;
-            $pagoAlerta->IDRegistroAlerta = $alerta->IDRegistroAlerta;
-            $pagoAlerta->InstrumentoMonetario = $formaPagoPago->FormaPago ?? null;
-            $pagoAlerta->save();
-        }
-
-        return $alerta;
+        return app(AlertaOperacionService::class)
+            ->crear($operacion, $cliente, $alertaData, $evidencias, $pagosOperacion, $resultadoAnalisis, $idFormaPago);
     }
 
     private function generarReporteRegulatorio($operacion, $reporte): void
@@ -819,45 +769,7 @@ class OperacionesController extends Controller
 
     private function determinarEstatusAlerta($alertaData, $operacion = null): string
     {
-        $patron = $alertaData['patron'] ?? '';
-
-        // Regla fija: Fraccionado, Cancelacion, Nuevo y Monto Inusual siempre se emiten en Generado,
-        // sin importar umbrales de monto.
-        if (in_array($patron, [
-            AnalisisPagosService::PATRON_FRACCIONADO,
-            AnalisisPagosService::PATRON_CANCELACION,
-            AnalisisPagosService::PATRON_MONTO_INUSUAL,
-            'Nuevo',
-        ], true)) {
-            return AnalisisPagosService::ESTATUS_GENERADO;
-        }
-
-        // Blindaje adicional case-insensitive para patrón "monto inusual" (legacy "inusual")
-        if (is_string($patron) && in_array(strtolower(trim($patron)), ['monto inusual', 'inusual'], true)) {
-            return AnalisisPagosService::ESTATUS_GENERADO;
-        }
-
-        if ($patron === AnalisisPagosService::PATRON_MONTO_RELEVANTE) {
-            return 'Por reportar';
-        }
-
-        if ($patron === AnalisisPagosService::PATRON_PPE) {
-            return AnalisisPagosService::ESTATUS_GENERADO;
-        }
-
-        // NOTA: El patrón Monto Inusual siempre se emite en Generado (ver regla fija arriba).
-        // No se aplica umbral de monto mínimo ni cierre automático.
-
-        if ($operacion) {
-            $montoMinimoUSD = CatParametriaPLD::getMontoMinimoAlerta();
-            $primaTotalUSD = app(AnalisisPagosService::class)->convertirAUSD((float) $operacion->PrimaTotal, $operacion->IDMoneda, null, $operacion->FechaEmision);
-
-            if ($primaTotalUSD !== null && $primaTotalUSD < $montoMinimoUSD) {
-                return AnalisisPagosService::ESTATUS_CERRADO;
-            }
-        }
-
-        return AnalisisPagosService::ESTATUS_GENERADO;
+        return app(AlertaOperacionService::class)->determinarEstatus($alertaData, $operacion);
     }
 
     /**
@@ -1109,7 +1021,7 @@ class OperacionesController extends Controller
             $logOperacionData['cancelaPoliza'] = true; // Marcarla como cancelada en el log
 
             // Si el modelo LogOperaciones no permite autoincrementar el PK, asegúrate de pasarlo (No autoincrement)
-            $logOperacion = new \App\Models\LogOperaciones;
+            $logOperacion = new LogOperaciones;
             $logOperacion->fill($logOperacionData);
             $logOperacion->save();
 

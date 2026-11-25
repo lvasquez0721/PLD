@@ -12,6 +12,7 @@ import {
     Bug,
     Calculator,
     CheckCircle2,
+    Database,
     Download,
     Lock,
     RefreshCw,
@@ -29,6 +30,7 @@ interface Ejercicio {
     fecha_inicio: string;
     fecha_fin: string;
     estado: 'borrador' | 'calculado' | 'cerrado';
+    fuente_datos: 'insumos' | 'local';
     version_metodologia: string;
     mitigantes: any[];
     parametros: any | null;
@@ -61,6 +63,8 @@ const props = defineProps<{
     parametrosDefault: any;
     trazas: any[];
     puedeEditar: boolean;
+    datosLocales: { operaciones: number; alertas: number } | null;
+    resumenLocal: any | null;
     importacionReciente: any | null;
     erroresImportacion: any[];
     toast?: { type: 'success' | 'error' | 'warning'; message: string };
@@ -96,6 +100,15 @@ const tabs = [
 const r = computed(() => props.ejercicio.resultados);
 const elementos = computed(() => r.value?.elementos ?? null);
 const institucion = computed(() => r.value?.institucion ?? null);
+const fuenteDatos = computed<'insumos' | 'local'>(
+    () => props.ejercicio.fuente_datos ?? 'insumos',
+);
+const tiposInsumo = computed<Array<'clientes' | 'siniestros' | 'alertas'>>(() =>
+    fuenteDatos.value === 'local'
+        ? ['siniestros']
+        : ['clientes', 'siniestros', 'alertas'],
+);
+const importandoLocal = ref(false);
 
 const importForms = {
     clientes: useForm<{ archivo: File | null }>({ archivo: null }),
@@ -168,6 +181,43 @@ function confirmar(importacion: any) {
         `/ebr/${props.ejercicio.id}/importaciones/${importacion.id}/confirmar`,
         {},
         { preserveScroll: true },
+    );
+}
+
+function cambiarFuente(fuente: 'insumos' | 'local') {
+    const mensaje =
+        fuente === 'local'
+            ? 'Se usará la base local para clientes/pólizas y alertas; solo cargarás el CSV de siniestros. ¿Continuar?'
+            : 'Se usarán los tres archivos CSV como fuente de datos. ¿Continuar?';
+    if (!confirm(mensaje)) return;
+
+    router.put(
+        `/ebr/${props.ejercicio.id}/fuente-datos`,
+        { fuente_datos: fuente },
+        { preserveScroll: true },
+    );
+}
+
+function importarLocal() {
+    if (
+        !confirm(
+            '¿Importar clientes/pólizas y alertas desde la base local? Se reemplazarán los datos locales actuales del ejercicio.',
+        )
+    )
+        return;
+
+    router.post(
+        `/ebr/${props.ejercicio.id}/local/importar`,
+        {},
+        {
+            preserveScroll: true,
+            onStart: () => {
+                importandoLocal.value = true;
+            },
+            onFinish: () => {
+                importandoLocal.value = false;
+            },
+        },
     );
 }
 
@@ -610,6 +660,60 @@ function estadoImportacion(estado: string) {
 
             <div v-if="tab === 'insumos'" class="space-y-5">
                 <div
+                    class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-neutral-800 dark:bg-neutral-950"
+                >
+                    <div
+                        class="flex flex-wrap items-center justify-between gap-3"
+                    >
+                        <div>
+                            <div
+                                class="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100"
+                            >
+                                <Database class="h-4 w-4 text-emerald-600" />
+                                Fuente de datos:
+                                <span class="text-emerald-700 dark:text-emerald-400">
+                                    {{
+                                        fuenteDatos === 'local'
+                                            ? 'Base local (solo siniestros)'
+                                            : 'Insumos CSV (3 archivos)'
+                                    }}
+                                </span>
+                            </div>
+                            <p
+                                class="mt-1 text-xs text-slate-500 dark:text-slate-400"
+                            >
+                                {{
+                                    fuenteDatos === 'local'
+                                        ? 'Clientes/pólizas y alertas se obtienen de la base local (tbOperaciones y tbAlertas). Solo debes cargar el CSV de siniestros.'
+                                        : 'Debes cargar los CSV de clientes/pólizas, siniestros y alertas.'
+                                }}
+                            </p>
+                        </div>
+                        <div
+                            v-if="
+                                puedeEditar && ejercicio.estado !== 'cerrado'
+                            "
+                            class="flex flex-wrap gap-2"
+                        >
+                            <button
+                                v-if="fuenteDatos !== 'insumos'"
+                                class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-neutral-700 dark:text-slate-200 dark:hover:bg-neutral-800"
+                                @click="cambiarFuente('insumos')"
+                            >
+                                Usar 3 CSV
+                            </button>
+                            <button
+                                v-else
+                                class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-neutral-700 dark:text-slate-200 dark:hover:bg-neutral-800"
+                                @click="cambiarFuente('local')"
+                            >
+                                Usar base local
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <div
                     v-if="importacionReciente"
                     class="rounded-2xl border p-4 text-sm"
                     :class="
@@ -685,15 +789,130 @@ function estadoImportacion(estado: string) {
                             <span v-if="warn.valor">({{ warn.valor }})</span>
                         </div>
                     </div>
+                    <div
+                        v-if="resumenLocal"
+                        class="mt-3 grid gap-2 text-xs sm:grid-cols-2"
+                    >
+                        <div
+                            class="rounded-lg bg-white/70 p-3 dark:bg-neutral-950/60"
+                        >
+                            <div class="font-semibold">Clientes/pólizas</div>
+                            {{ resumenLocal.clientes?.filas_validas ?? 0 }}
+                            fila(s) válida(s) ·
+                            {{ resumenLocal.clientes?.filas_error ?? 0 }}
+                            error(es)
+                        </div>
+                        <div
+                            class="rounded-lg bg-white/70 p-3 dark:bg-neutral-950/60"
+                        >
+                            <div class="font-semibold">Alertas</div>
+                            {{ resumenLocal.alertas?.filas_validas ?? 0 }}
+                            fila(s) válida(s) ·
+                            {{ resumenLocal.alertas?.filas_error ?? 0 }}
+                            error(es)
+                        </div>
+                    </div>
                 </div>
 
-                <div class="grid gap-5 lg:grid-cols-3">
+                <div
+                    class="grid gap-5"
+                    :class="
+                        fuenteDatos === 'local'
+                            ? 'lg:grid-cols-2'
+                            : 'lg:grid-cols-3'
+                    "
+                >
                     <div
-                        v-for="tipo in [
-                            'clientes',
-                            'siniestros',
-                            'alertas',
-                        ] as const"
+                        v-if="fuenteDatos === 'local'"
+                        class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-neutral-800 dark:bg-neutral-950"
+                    >
+                        <div class="flex items-start justify-between gap-2">
+                            <div>
+                                <h2
+                                    class="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100"
+                                >
+                                    <Database class="h-4 w-4 text-emerald-600" />
+                                    Clientes y alertas locales
+                                </h2>
+                                <p
+                                    class="mt-1 text-xs text-slate-500 dark:text-slate-400"
+                                >
+                                    Se obtienen de tbOperaciones, tbClientes y
+                                    tbAlertas del periodo del ejercicio.
+                                    Reemplazan los datos de clientes y alertas
+                                    cargados previamente.
+                                </p>
+                            </div>
+                        </div>
+                        <div class="mt-4 grid grid-cols-2 gap-2 text-xs">
+                            <div
+                                class="rounded-lg bg-slate-50 p-3 dark:bg-neutral-900"
+                            >
+                                <div class="text-slate-500 dark:text-slate-400">
+                                    Operaciones
+                                </div>
+                                <div
+                                    class="text-lg font-semibold text-slate-900 dark:text-slate-100"
+                                >
+                                    {{ datosLocales?.operaciones ?? 0 }}
+                                </div>
+                            </div>
+                            <div
+                                class="rounded-lg bg-slate-50 p-3 dark:bg-neutral-900"
+                            >
+                                <div class="text-slate-500 dark:text-slate-400">
+                                    Alertas
+                                </div>
+                                <div
+                                    class="text-lg font-semibold text-slate-900 dark:text-slate-100"
+                                >
+                                    {{ datosLocales?.alertas ?? 0 }}
+                                </div>
+                            </div>
+                        </div>
+                        <p
+                            class="mt-3 rounded-lg bg-amber-50 p-3 text-xs text-amber-800 dark:bg-amber-500/10 dark:text-amber-200"
+                        >
+                            La base local no contiene ramo/producto: todas las
+                            operaciones se calcularán con el grupo
+                            <strong>Otro</strong> del elemento Productos.
+                        </p>
+                        <button
+                            class="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:opacity-60 dark:bg-emerald-600 dark:hover:bg-emerald-700"
+                            :disabled="
+                                !puedeEditar ||
+                                ejercicio.estado === 'cerrado' ||
+                                importandoLocal ||
+                                (datosLocales?.operaciones ?? 0) === 0
+                            "
+                            @click="importarLocal"
+                        >
+                            <Database class="h-4 w-4" />
+                            {{
+                                importandoLocal
+                                    ? 'Importando…'
+                                    : 'Importar clientes y alertas'
+                            }}
+                        </button>
+                        <p
+                            v-if="(datosLocales?.operaciones ?? 0) === 0"
+                            class="mt-2 text-xs text-red-600"
+                        >
+                            No hay operaciones con FechaEmision dentro del
+                            periodo. Revisa las fechas del ejercicio o la
+                            sincronización local.
+                        </p>
+                        <p
+                            v-else-if="(datosLocales?.alertas ?? 0) === 0"
+                            class="mt-2 text-xs text-amber-700 dark:text-amber-300"
+                        >
+                            No hay alertas en el periodo; el elemento
+                            Transacciones se calculará en cero.
+                        </p>
+                    </div>
+
+                    <div
+                        v-for="tipo in tiposInsumo"
                         :key="tipo"
                         class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-neutral-800 dark:bg-neutral-950"
                     >
@@ -790,6 +1009,7 @@ function estadoImportacion(estado: string) {
                                 <tr>
                                     <th class="px-4 py-3">Fecha</th>
                                     <th class="px-4 py-3">Tipo</th>
+                                    <th class="px-4 py-3">Origen</th>
                                     <th class="px-4 py-3">Archivo</th>
                                     <th class="px-4 py-3">Filas</th>
                                     <th class="px-4 py-3">Estado</th>
@@ -807,6 +1027,13 @@ function estadoImportacion(estado: string) {
                                     </td>
                                     <td class="px-4 py-3 capitalize">
                                         {{ i.tipo }}
+                                    </td>
+                                    <td class="px-4 py-3 text-xs">
+                                        {{
+                                            i.origen === 'local'
+                                                ? 'Base local'
+                                                : 'CSV'
+                                        }}
                                     </td>
                                     <td class="px-4 py-3 text-xs">
                                         {{ i.nombre_archivo }}
@@ -844,7 +1071,7 @@ function estadoImportacion(estado: string) {
                                 </tr>
                                 <tr v-if="importaciones.length === 0">
                                     <td
-                                        colspan="6"
+                                        colspan="7"
                                         class="px-4 py-6 text-center text-slate-500"
                                     >
                                         Sin importaciones.

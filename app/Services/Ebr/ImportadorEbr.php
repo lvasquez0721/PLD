@@ -75,6 +75,7 @@ class ImportadorEbr
         $importacion = EbrImportacion::create([
             'ejercicio_id' => $ejercicio->id,
             'tipo' => $tipo,
+            'origen' => 'insumos',
             'nombre_archivo' => $archivo->getClientOriginalName(),
             'ruta' => $ruta,
             'hash' => hash_file('sha256', Storage::disk('local')->path($ruta)),
@@ -132,6 +133,63 @@ class ImportadorEbr
         return $importacion->fresh();
     }
 
+    /**
+     * Importa insumos obtenidos de la base local (clientes/pólizas o alertas).
+     *
+     * @param  array<int, array<string, mixed>>  $filas  Filas con claves equivalentes al CSV.
+     */
+    public function importarLocal(EbrEjercicio $ejercicio, string $tipo, array $filas, ?int $usuarioId = null): EbrImportacion
+    {
+        abort_unless(in_array($tipo, ['clientes', 'alertas'], true), 400, 'Tipo de insumo local no soportado.');
+
+        $this->periodoInicio = Carbon::parse($ejercicio->fecha_inicio)->startOfDay();
+        $this->periodoFin = Carbon::parse($ejercicio->fecha_fin)->endOfDay();
+        $parsed = $this->procesarFilas($tipo, $filas, $ejercicio, [], [], $tipo === 'alertas');
+
+        $importacion = EbrImportacion::create([
+            'ejercicio_id' => $ejercicio->id,
+            'tipo' => $tipo,
+            'origen' => 'local',
+            'nombre_archivo' => $tipo === 'clientes'
+                ? 'Base local: operaciones y clientes'
+                : 'Base local: alertas',
+            'ruta' => null,
+            'hash' => hash('sha256', json_encode($parsed['rows'])),
+            'total_filas' => $parsed['total'],
+            'filas_validas' => $parsed['validas'],
+            'filas_error' => count($parsed['errores']),
+            'errores' => array_slice($parsed['errores'], 0, 500),
+            'resumen' => $parsed['resumen'],
+            'estado' => empty($parsed['errores']) ? 'prevalidado' : 'error',
+            'usuario_id' => $usuarioId,
+        ]);
+
+        if ($importacion->estado === 'error') {
+            return $importacion;
+        }
+
+        DB::transaction(function () use ($ejercicio, $importacion, $parsed, $tipo) {
+            match ($tipo) {
+                'clientes' => $this->guardarClientes($ejercicio, $parsed['rows']),
+                'alertas' => $this->guardarAlertas($ejercicio, $parsed['rows']),
+            };
+
+            $importacion->update([
+                'estado' => 'importado',
+                'filas_validas' => $parsed['validas'],
+                'filas_error' => 0,
+                'errores' => [],
+                'resumen' => $parsed['resumen'],
+            ]);
+        });
+
+        if ($ejercicio->estado === 'calculado') {
+            $ejercicio->update(['estado' => 'borrador', 'resultados' => null, 'totales' => null, 'calculado_at' => null]);
+        }
+
+        return $importacion->fresh();
+    }
+
     private function parsear(string $path, string $tipo, ?EbrEjercicio $ejercicio = null): array
     {
         $contenido = (string) file_get_contents($path);
@@ -149,16 +207,9 @@ class ImportadorEbr
         $file->setCsvControl($delimitador, '"', '\\');
 
         $this->advertencias = [];
-        $this->omitidas = ['siniestros' => 0, 'alertas' => 0];
-        $this->cargarVinculos($ejercicio);
-        if ($ejercicio && in_array($tipo, ['siniestros', 'alertas'], true) && $this->polizasEjercicio === null) {
-            $this->advertir('vinculo', null, 'No hay pólizas del periodo importadas; las referencias de este archivo se validarán al calcular el EBR.');
-        }
-
         $headers = [];
-        $rows = [];
+        $filas = [];
         $errores = [];
-        $claves = [];
         $linea = 0;
         while (! $file->eof()) {
             $data = $file->fgetcsv();
@@ -174,12 +225,51 @@ class ImportadorEbr
                 continue;
             }
 
-            $this->lineaActual = $linea;
             $fila = [];
             foreach ($headers as $i => $header) {
                 $fila[$header] = trim((string) ($data[$i] ?? ''));
             }
             $fila['__linea'] = $linea;
+            $filas[] = $fila;
+        }
+        @unlink($tmp);
+
+        $advertenciasHeaders = $this->advertencias;
+
+        return $this->procesarFilas($tipo, $filas, $ejercicio, $errores, $advertenciasHeaders);
+    }
+
+    /**
+     * Normaliza, valida y deduplica filas ya estructuradas por encabezado.
+     *
+     * Se comparte entre la importación CSV y la extracción de la base local
+     * para que ambos orígenes produzcan exactamente el mismo resultado.
+     *
+     * @param  array<int, array<string, mixed>>  $filas
+     * @param  array<int, array<string, mixed>>  $erroresIniciales
+     * @param  array<int, array<string, mixed>>  $advertenciasIniciales
+     */
+    private function procesarFilas(
+        string $tipo,
+        array $filas,
+        ?EbrEjercicio $ejercicio = null,
+        array $erroresIniciales = [],
+        array $advertenciasIniciales = [],
+        bool $tolerarDuplicados = false
+    ): array {
+        $this->advertencias = $advertenciasIniciales;
+        $this->omitidas = ['siniestros' => 0, 'alertas' => 0];
+        $this->cargarVinculos($ejercicio);
+        if ($ejercicio && in_array($tipo, ['siniestros', 'alertas'], true) && $this->polizasEjercicio === null) {
+            $this->advertir('vinculo', null, 'No hay pólizas del periodo importadas; las referencias de este archivo se validarán al calcular el EBR.');
+        }
+
+        $rows = [];
+        $errores = $erroresIniciales;
+        $claves = [];
+        foreach ($filas as $indice => $fila) {
+            $linea = (int) ($fila['__linea'] ?? ($indice + 1));
+            $this->lineaActual = $linea;
 
             $resultado = match ($tipo) {
                 'clientes' => $this->normalizarCliente($fila),
@@ -207,6 +297,12 @@ class ImportadorEbr
                 'alertas' => $resultado['data']['row_hash'] ?? null,
             };
             if ($clave !== null && isset($claves[$clave])) {
+                if ($tolerarDuplicados) {
+                    $this->omitidas[$tipo] = ($this->omitidas[$tipo] ?? 0) + 1;
+
+                    continue;
+                }
+
                 $errores[] = [
                     'linea' => $linea,
                     'campo' => $tipo === 'clientes' ? 'id_operacion' : ($tipo === 'siniestros' ? 'no_siniestro' : null),
@@ -221,7 +317,6 @@ class ImportadorEbr
             }
             $rows[] = $resultado['data'];
         }
-        @unlink($tmp);
 
         $resumen = $this->resumen($tipo, $rows, count($errores));
         $resumen['advertencias'] = array_slice($this->advertencias, 0, 100);
@@ -229,7 +324,7 @@ class ImportadorEbr
         $resumen['omitidas'] = $this->omitidas;
 
         return [
-            'total' => max(0, $linea - 1),
+            'total' => count($filas),
             'validas' => count($rows),
             'rows' => $rows,
             'errores' => $errores,
@@ -428,6 +523,9 @@ class ImportadorEbr
         if ($edadRaw !== null && ($edadRaw < 0 || $edadRaw > 120)) {
             $this->advertir('edad', $edadRaw, 'Edad fuera de rango; se recalculó desde la fecha de nacimiento o se usará null.');
         }
+        if ($edad === null) {
+            $edad = $this->edadDesdeRango($fila['rango_edad'] ?? '');
+        }
 
         $antiguedadEmpresaRaw = $this->numeroONull($fila['antiguedad_empresa_anios'] ?? '');
         $antiguedadEmpresa = null;
@@ -442,6 +540,9 @@ class ImportadorEbr
         }
         if ($antiguedadEmpresaRaw !== null && ($antiguedadEmpresaRaw < 0 || $antiguedadEmpresaRaw > 200)) {
             $this->advertir('antiguedad_empresa_anios', $antiguedadEmpresaRaw, 'Antigüedad de la empresa fuera de rango; se recalculó o se usará null.');
+        }
+        if ($antiguedadEmpresa === null) {
+            $antiguedadEmpresa = $this->edadDesdeRango($fila['rango_edad'] ?? '');
         }
 
         $antiguedadRelacionRaw = $this->numeroONull($fila['antiguedad_relacion_anios'] ?? '');
@@ -495,6 +596,7 @@ class ImportadorEbr
             'actividad_nivel_riesgo' => $actividad['nivel_riesgo'],
             'actividad_agrupada' => $actividad['ocupacion_agrupada'],
             'estado' => $estado,
+            'estado_operacion' => $this->esNulo($fila['estado_operacion'] ?? '') ? $estado : (trim((string) ($fila['estado_operacion'] ?? '')) ?: $estado),
             'pais_nacionalidad' => $this->esNulo($fila['pais_nacionalidad'] ?? '') ? 'México' : (trim((string) ($fila['pais_nacionalidad'] ?? '')) ?: 'México'),
             'pais_operacion' => $this->esNulo($fila['pais_operacion'] ?? '') ? 'México' : (trim((string) ($fila['pais_operacion'] ?? '')) ?: 'México'),
             'categoria_pld' => $categoria,
@@ -563,11 +665,20 @@ class ImportadorEbr
         }
 
         $noPoliza = $this->esNulo($fila['no_poliza'] ?? '') ? '' : trim((string) ($fila['no_poliza'] ?? ''));
-        if ($this->polizasEjercicio !== null && $noPoliza !== '' && ! isset($this->polizasEjercicio[$noPoliza])) {
-            $this->advertir('no_poliza', $noPoliza, 'La póliza no tiene operación en el periodo; el siniestro se omitió.');
-
-            return ['omitida' => true];
+        $tipoPersona = $this->tipoPersona((string) ($fila['tipo_persona'] ?? ''));
+        $categoria = $this->categoriaPld($fila['categoria_pld'] ?? '');
+        $actividad = $this->actividadCatalogo((string) ($fila['ocupacion_giro'] ?? ''));
+        $edad = $this->numeroONull($fila['edad'] ?? '');
+        if ($edad !== null && ($edad < 0 || $edad > 120)) {
+            $edad = $this->edadDesdeRango($fila['rango_edad'] ?? '');
         }
+        $antiguedadRelacion = $this->numeroONull($fila['antiguedad_relacion_anios'] ?? '');
+        $antiguedadEmpresa = $this->numeroONull($fila['antiguedad_empresa_anios'] ?? '');
+        if ($antiguedadEmpresa === null && $tipoPersona === 'Persona Moral') {
+            $antiguedadEmpresa = $this->edadDesdeRango($fila['rango_edad'] ?? '');
+        }
+        $estado = $this->esNulo($fila['estado'] ?? '') ? null : (trim((string) ($fila['estado'] ?? '')) ?: null);
+        $estadoOperacion = $this->esNulo($fila['estado_operacion'] ?? '') ? $estado : (trim((string) ($fila['estado_operacion'] ?? '')) ?: $estado);
 
         $data = [
             'no_siniestro' => trim((string) ($fila['no_siniestro'] ?? '')),
@@ -578,10 +689,22 @@ class ImportadorEbr
             'moneda' => $moneda,
             'tipo_cambio' => $tipoCambio,
             'num_operaciones_salida' => max(1, (int) ($this->numeroONull($fila['num_operaciones_salida'] ?? '') ?? 1)),
-            'estado' => $this->esNulo($fila['estado'] ?? '') ? null : (trim((string) ($fila['estado'] ?? '')) ?: null),
+            'estado' => $estado,
             'producto' => $this->esNulo($fila['producto'] ?? '') ? null : (trim((string) ($fila['producto'] ?? '')) ?: null),
             'grupo_producto' => $this->esNulo($fila['grupo_producto'] ?? '') ? null : (trim((string) ($fila['grupo_producto'] ?? '')) ?: null),
             'canal' => $this->esNulo($fila['canal'] ?? '') ? null : (trim((string) ($fila['canal'] ?? '')) ?: null),
+            'tipo_persona' => $tipoPersona,
+            'edad' => $edad,
+            'antiguedad_relacion_anios' => $antiguedadRelacion,
+            'antiguedad_empresa_anios' => $antiguedadEmpresa,
+            'ocupacion_giro' => $actividad['ocupacion_giro'],
+            'actividad_nivel_riesgo' => $actividad['nivel_riesgo'],
+            'actividad_agrupada' => $actividad['ocupacion_agrupada'],
+            'categoria_pld' => $categoria,
+            'lista_riesgo' => $this->listaRiesgo($categoria),
+            'agente' => $this->esNulo($fila['agente'] ?? '') ? null : (trim((string) ($fila['agente'] ?? '')) ?: null),
+            'pais_nacionalidad' => $this->esNulo($fila['pais_nacionalidad'] ?? '') ? 'México' : (trim((string) ($fila['pais_nacionalidad'] ?? '')) ?: 'México'),
+            'estado_operacion' => $estadoOperacion,
         ];
         $data['row_hash'] = hash('sha256', json_encode($data));
 
@@ -824,6 +947,41 @@ class ImportadorEbr
         return $alias[$header] ?? $header;
     }
 
+    private function edadDesdeRango(?string $rango): ?float
+    {
+        $r = $this->normalizar($rango);
+
+        if ($r === '') {
+            return null;
+        }
+        if (str_contains($r, '+60') || str_contains($r, '61')) {
+            return 65.0;
+        }
+        if (str_contains($r, '41-60')) {
+            return 50.0;
+        }
+        if (str_contains($r, '26-40')) {
+            return 35.0;
+        }
+        if (str_contains($r, '18-25')) {
+            return 22.0;
+        }
+        if (str_contains($r, '+10')) {
+            return 15.0;
+        }
+        if (str_contains($r, '6-10')) {
+            return 8.0;
+        }
+        if (str_contains($r, '3-5')) {
+            return 4.0;
+        }
+        if (str_contains($r, '0-2')) {
+            return 1.0;
+        }
+
+        return null;
+    }
+
     private function tipoPersona(string $valor): ?string
     {
         $valor = $this->normalizar($valor);
@@ -926,6 +1084,23 @@ class ImportadorEbr
         $valor = preg_replace('/\s*\(?\s*uso\s+exclusivo\s+cnbv\s*\)?\s*/iu', '', $valor) ?? $valor;
 
         return trim($valor);
+    }
+
+    private function categoriaPld(?string $categoria): string
+    {
+        $c = $this->normalizar($categoria);
+
+        if (str_contains($c, 'otras listas') || str_contains($c, 'persona / empresa autorizada')) {
+            return 'Otras listas de riesgo';
+        }
+        if (str_contains($c, 'pep')) {
+            return 'PEP nacional';
+        }
+        if (str_contains($c, 'bloqueada')) {
+            return 'Personas bloqueadas';
+        }
+
+        return 'Sin coincidencia en listas';
     }
 
     private function listaRiesgo(string $categoria): int

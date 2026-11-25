@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Middleware\EnsureSitSyncAccess;
 use App\Http\Middleware\HandleAppearance;
 use App\Http\Middleware\HandleInertiaRequests;
 use App\Http\Middleware\LogApiRequests;
@@ -28,6 +29,10 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->api(append: [
             LogApiRequests::class,
+        ]);
+
+        $middleware->alias([
+            'sit.sync' => EnsureSitSyncAccess::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {

@@ -88,7 +88,7 @@ test('acepta siniestros con fecha de pago fuera del periodo', function () {
         ->and($importacion->filas_error)->toBe(0);
 });
 
-test('omite siniestros de polizas sin operacion en el periodo', function () {
+test('incluye siniestros de polizas sin operacion en el periodo', function () {
     Storage::fake('local');
 
     $ejercicio = ebrEjercicioSiniestros();
@@ -104,13 +104,12 @@ test('omite siniestros de polizas sin operacion en el periodo', function () {
     );
 
     expect($importacion->estado)->toBe('prevalidado')
-        ->and($importacion->filas_validas)->toBe(0)
-        ->and($importacion->resumen['omitidas']['siniestros'])->toBe(1)
-        ->and($importacion->resumen['advertencias_total'])->toBe(1);
+        ->and($importacion->filas_validas)->toBe(1)
+        ->and($importacion->resumen['omitidas']['siniestros'])->toBe(0);
 
     $importador->importar($ejercicio, $importacion);
 
-    expect(EbrSiniestro::count())->toBe(0);
+    expect(EbrSiniestro::count())->toBe(1);
 });
 
 test('rechaza siniestros duplicados por no_siniestro', function () {

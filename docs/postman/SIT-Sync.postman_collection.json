@@ -1,0 +1,113 @@
+{
+  "info": {
+    "name": "PLD - Sincronización SIT",
+    "description": "Colección de ejemplo para la API de sincronización masiva SIT → PLD. Reemplaza {{baseUrl}} y {{token}}.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "https://uat-pld.tlalocseguros.com/api/sit"
+    },
+    {
+      "key": "token",
+      "value": "PEGA_AQUI_EL_TOKEN_SIT"
+    },
+    {
+      "key": "batchId",
+      "value": "SIT-CLI-20261124-0001"
+    }
+  ],
+  "item": [
+    {
+      "name": "Clientes",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{token}}" },
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "url": { "raw": "{{baseUrl}}/clientes", "host": ["{{baseUrl}}"], "path": ["clientes"] },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"batch_id\": \"SIT-CLI-20261124-0001\",\n  \"modo\": \"upsert\",\n  \"evaluar_riesgo\": false,\n  \"registros\": [\n    {\n      \"id_externo\": \"SIT-C-000123\",\n      \"RFC\": \"PELJ900101AB1\",\n      \"nombre\": \"JUAN\",\n      \"apellidoPaterno\": \"PEREZ\",\n      \"apellidoMaterno\": \"LOPEZ\",\n      \"razonSocial\": null,\n      \"IDTipoPersona\": 1,\n      \"CURP\": \"PELJ900101HDFRRN01\",\n      \"IDOcupacionGiro\": null,\n      \"fechaNacimiento\": \"1990-01-01\",\n      \"fechaConstitucion\": null,\n      \"folioMercantil\": null,\n      \"IDNacionalidad\": \"MX\",\n      \"IDEstadoNacimiento\": 9,\n      \"Preguntas\": null,\n      \"ingresosEstimados\": 15000,\n      \"Activo\": true,\n      \"domicilios\": [\n        {\n          \"calle\": \"AV. REFORMA\",\n          \"noExterior\": \"123\",\n          \"noInterior\": null,\n          \"colonia\": \"CENTRO\",\n          \"CP\": \"06000\",\n          \"IDEstado\": 9,\n          \"municipio\": \"CUAUHTEMOC\",\n          \"localidad\": \"CIUDAD DE MEXICO\",\n          \"telefono\": \"5555555555\"\n        }\n      ]\n    }\n  ]\n}",
+          "options": { "raw": { "language": "json" } }
+        }
+      }
+    },
+    {
+      "name": "Operaciones",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{token}}" },
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "url": { "raw": "{{baseUrl}}/operaciones", "host": ["{{baseUrl}}"], "path": ["operaciones"] },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"batch_id\": \"SIT-OPS-20261124-0001\",\n  \"modo\": \"insert_only\",\n  \"generar_alertas\": false,\n  \"registros\": [\n    {\n      \"id_externo\": \"SIT-O-000456\",\n      \"cliente_id_externo\": \"SIT-C-000123\",\n      \"FolioPoliza\": \"POL-0001-0001\",\n      \"FolioEndoso\": null,\n      \"FechaEmision\": \"2026-11-10\",\n      \"PrimaTotal\": 150000,\n      \"IDMoneda\": \"MXN\",\n      \"FechaInicioVigencia\": \"2026-11-10\",\n      \"FechaFinVigencia\": \"2027-11-10\",\n      \"GastosEmision\": 0,\n      \"IDFormaPago\": 1,\n      \"IDTipoPago\": 4,\n      \"PagaTercero\": false,\n      \"EsquemaDePago\": \"ANU01\",\n      \"EsEndosoCancelacion\": false,\n      \"beneficiarios\": []\n    }\n  ]\n}",
+          "options": { "raw": { "language": "json" } }
+        }
+      }
+    },
+    {
+      "name": "Pagos",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{token}}" },
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "url": { "raw": "{{baseUrl}}/pagos", "host": ["{{baseUrl}}"], "path": ["pagos"] },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"batch_id\": \"SIT-PAG-20261124-0001\",\n  \"modo\": \"insert_only\",\n  \"generar_alertas\": false,\n  \"registros\": [\n    {\n      \"id_externo\": \"SIT-P-000789\",\n      \"operacion_id_externo\": \"SIT-O-000456\",\n      \"cliente_id_externo\": \"SIT-C-000123\",\n      \"Monto\": 150000,\n      \"IDMoneda\": \"MXN\",\n      \"IDFormaPago\": 1,\n      \"TipoCambio\": 1,\n      \"FechaPago\": \"2026-11-10\",\n      \"PagaTercero\": false,\n      \"AvisoDeCobro\": null,\n      \"folioPoliza\": \"POL-0001-0001\",\n      \"folioEndoso\": null\n    }\n  ]\n}",
+          "options": { "raw": { "language": "json" } }
+        }
+      }
+    },
+    {
+      "name": "Alertas",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{token}}" },
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "url": { "raw": "{{baseUrl}}/alertas", "host": ["{{baseUrl}}"], "path": ["alertas"] },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"batch_id\": \"SIT-ALE-20261124-0001\",\n  \"modo\": \"upsert\",\n  \"emitir_reporte\": false,\n  \"registros\": [\n    {\n      \"id_externo\": \"SIT-A-000999\",\n      \"Patron\": \"Fraccionado\",\n      \"Estatus\": \"Generado\",\n      \"cliente_id_externo\": \"SIT-C-000123\",\n      \"operacion_id_externo\": \"SIT-O-000456\",\n      \"FechaDeteccion\": \"2026-11-10\",\n      \"HoraDeteccion\": \"12:00:00\",\n      \"FechaOperacion\": \"2026-11-10\",\n      \"HoraOperacion\": \"12:00:00\",\n      \"MontoOperacion\": 150000,\n      \"InstrumentoMonetario\": \"Efectivo\",\n      \"Descripcion\": \"Pagos fraccionados detectados\",\n      \"Razones\": \"Prima liquidada en 2 pagos.\",\n      \"Evidencias\": \"\",\n      \"IDMoneda\": \"MXN\",\n      \"pagos\": [\n        { \"pago_id_externo\": \"SIT-P-000789\", \"InstrumentoMonetario\": \"Efectivo\" }\n      ]\n    }\n  ]\n}",
+          "options": { "raw": { "language": "json" } }
+        }
+      }
+    },
+    {
+      "name": "Consultar lote",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{token}}" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "url": { "raw": "{{baseUrl}}/lotes/{{batchId}}", "host": ["{{baseUrl}}"], "path": ["lotes", "{{batchId}}"] }
+      }
+    },
+    {
+      "name": "Errores del lote",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{token}}" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "url": { "raw": "{{baseUrl}}/lotes/{{batchId}}/errores", "host": ["{{baseUrl}}"], "path": ["lotes", "{{batchId}}", "errores"] }
+      }
+    }
+  ]
+}

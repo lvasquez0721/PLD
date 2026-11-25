@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Ebr\EbrEjercicio;
 use App\Models\Ebr\EbrTraza;
 use App\Services\Ebr\CalculadoraEbr;
+use App\Services\Ebr\DatosLocalesEbr;
 use App\Services\Ebr\ExportadorTraza;
 use App\Services\Ebr\ParametrosEbr;
 use Carbon\Carbon;
@@ -28,6 +29,7 @@ class EbrController extends Controller
                 'fecha_inicio' => $e->fecha_inicio?->format('Y-m-d'),
                 'fecha_fin' => $e->fecha_fin?->format('Y-m-d'),
                 'estado' => $e->estado,
+                'fuente_datos' => $e->fuente_datos ?? 'insumos',
                 'totales' => $e->totales,
                 'polizas_count' => $e->polizas()->where('excluida', false)->distinct()->count('no_poliza'),
                 'operaciones_count' => $e->polizas()->where('excluida', false)->count(),
@@ -53,8 +55,11 @@ class EbrController extends Controller
             'anio' => ['required', 'integer', 'min:2000', 'max:2100', 'unique:ebr_ejercicios,anio'],
             'fecha_inicio' => ['required', 'date'],
             'fecha_fin' => ['required', 'date', 'after_or_equal:fecha_inicio'],
+            'fuente_datos' => ['nullable', 'in:insumos,local'],
             'observaciones' => ['nullable', 'string'],
         ]);
+
+        $fuenteDatos = $data['fuente_datos'] ?? 'insumos';
 
         $inicio = Carbon::parse($data['fecha_inicio'])->startOfDay();
         $fin = Carbon::parse($data['fecha_fin'])->startOfDay();
@@ -81,6 +86,7 @@ class EbrController extends Controller
             'fecha_inicio' => $data['fecha_inicio'],
             'fecha_fin' => $data['fecha_fin'],
             'estado' => 'borrador',
+            'fuente_datos' => $fuenteDatos,
             'version_metodologia' => config('ebr.version_metodologia'),
             'parametros_version_id' => $version->id,
             'parametros' => $parametros,
@@ -91,7 +97,9 @@ class EbrController extends Controller
 
         return redirect()->route('ebr.show', $ejercicio)->with('toast', [
             'type' => 'success',
-            'message' => "Ejercicio EBR {$ejercicio->anio} creado. Descarga las plantillas e importa los insumos.",
+            'message' => $fuenteDatos === 'local'
+                ? "Ejercicio EBR {$ejercicio->anio} creado. Carga los clientes y alertas desde la base local e importa el CSV de siniestros."
+                : "Ejercicio EBR {$ejercicio->anio} creado. Descarga las plantillas e importa los insumos.",
         ]);
     }
 
@@ -104,6 +112,10 @@ class EbrController extends Controller
         $parametrosEbr = app(ParametrosEbr::class);
         $parametrosEjercicio = $ejercicio->parametros ?: $parametrosEbr->resolver($ejercicio);
         $config = ParametrosEbr::fusionarConfig(config('ebr'), $parametrosEjercicio);
+        $fuenteDatos = $ejercicio->fuente_datos ?? 'insumos';
+        $datosLocales = $fuenteDatos === 'local'
+            ? app(DatosLocalesEbr::class)->resumen($ejercicio)
+            : null;
         $metodologia = [
             'version' => $config['version_metodologia'],
             'escala' => $config['escala'],
@@ -118,6 +130,7 @@ class EbrController extends Controller
         $importaciones = $ejercicio->importaciones()->latest()->limit(12)->get()->map(fn ($i) => [
             'id' => $i->id,
             'tipo' => $i->tipo,
+            'origen' => $i->origen ?? 'insumos',
             'nombre_archivo' => $i->nombre_archivo,
             'estado' => $i->estado,
             'total_filas' => $i->total_filas,
@@ -135,6 +148,7 @@ class EbrController extends Controller
                 'fecha_inicio' => $ejercicio->fecha_inicio?->format('Y-m-d'),
                 'fecha_fin' => $ejercicio->fecha_fin?->format('Y-m-d'),
                 'estado' => $ejercicio->estado,
+                'fuente_datos' => $fuenteDatos,
                 'version_metodologia' => $ejercicio->version_metodologia,
                 'mitigantes' => $ejercicio->mitigantes ?? $parametrosEjercicio['mitigantes'] ?? config('ebr.mitigantes'),
                 'parametros' => $parametrosEjercicio,
@@ -182,6 +196,8 @@ class EbrController extends Controller
                 ])
                 ->values(),
             'puedeEditar' => $this->puedeEditar(),
+            'datosLocales' => $datosLocales,
+            'resumenLocal' => session('resumen_local'),
             'importacionReciente' => session('importacion_reciente'),
             'erroresImportacion' => session('errores_importacion', []),
             'toast' => session('toast'),
@@ -305,6 +321,35 @@ class EbrController extends Controller
         ]);
     }
 
+    public function cambiarFuente(Request $request, EbrEjercicio $ejercicio)
+    {
+        $this->autorizarEdicion();
+
+        if ($ejercicio->estado === 'cerrado') {
+            return back()->with('toast', ['type' => 'error', 'message' => 'El ejercicio está cerrado. Reábrelo para cambiar la fuente de datos.']);
+        }
+
+        $data = $request->validate([
+            'fuente_datos' => ['required', 'in:insumos,local'],
+        ]);
+
+        if ($data['fuente_datos'] === ($ejercicio->fuente_datos ?? 'insumos')) {
+            return back();
+        }
+
+        $ejercicio->update([
+            'fuente_datos' => $data['fuente_datos'],
+            'requiere_recalculo' => $ejercicio->resultados !== null,
+        ]);
+
+        return back()->with('toast', [
+            'type' => 'success',
+            'message' => $data['fuente_datos'] === 'local'
+                ? 'Fuente de datos cambiada a base local. Carga clientes y alertas desde la base e importa el CSV de siniestros.'
+                : 'Fuente de datos cambiada a insumos CSV. Importa los tres archivos para reemplazar los datos actuales.',
+        ]);
+    }
+
     public function calcular(EbrEjercicio $ejercicio, CalculadoraEbr $calculadora)
     {
         $this->autorizarEdicion();
@@ -313,15 +358,19 @@ class EbrController extends Controller
             return back()->with('toast', ['type' => 'error', 'message' => 'El ejercicio está cerrado. Reábrelo para recalcular.']);
         }
 
+        $fuenteDatos = $ejercicio->fuente_datos ?? 'insumos';
         $clientesImportados = $ejercicio->importaciones()
             ->where('tipo', 'clientes')
+            ->where('origen', $fuenteDatos)
             ->where('estado', 'importado')
             ->exists();
 
         if (! $clientesImportados) {
             return back()->with('toast', [
                 'type' => 'error',
-                'message' => 'Importa y confirma la base de clientes/pólizas antes de calcular el EBR.',
+                'message' => $fuenteDatos === 'local'
+                    ? 'Carga los clientes y alertas desde la base local antes de calcular el EBR.'
+                    : 'Importa y confirma la base de clientes/pólizas antes de calcular el EBR.',
             ]);
         }
 

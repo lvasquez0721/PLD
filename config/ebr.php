@@ -85,6 +85,19 @@ return [
                 'listas' => ['Personas bloqueadas', 'Otras listas de riesgo', 'PEP nacional', 'Sin coincidencia'],
             ],
         ],
+
+        /*
+         * Ponderadores históricos del elemento Clientes.
+         * El informe manual 2025 usa las distribuciones PF/PM del libro 2024
+         * (vínculo [2]Clientes). Se aplican solo para el ejercicio 2025.
+         */
+        'distribucion_tipo_2024' => [
+            'clientes' => [0.8343653250773994, 0.16563467492260062],
+            'ops_in' => [0.524731182795699, 0.4752688172043011],
+            'ops_out' => [0.41353383458646614, 0.5864661654135338],
+            'monto_in' => [0.17697933284715905, 0.823020667152841],
+            'monto_out' => [0.16268844450635733, 0.8373115554936428],
+        ],
     ],
 
     'geografia' => [
@@ -120,8 +133,9 @@ return [
             ['codigo' => '5.1', 'nombre' => 'Operaciones realizadas por personas políticamente expuestas', 'puntaje' => 3, 'patron' => 'PPE', 'patrones' => ['PPE']],
             ['codigo' => '5.2', 'nombre' => 'Pago de la póliza en pagos fraccionados', 'puntaje' => 5, 'patron' => 'Fraccionado', 'patrones' => ['Fraccionado']],
             ['codigo' => '5.3', 'nombre' => 'Pago total y posterior cancelación', 'puntaje' => 3, 'patron' => 'Cancelacion', 'patrones' => ['Cancelacion', 'Cancelado']],
-            ['codigo' => '5.4', 'nombre' => 'Operaciones por montos mayores o iguales a 7,500 USD en efectivo', 'puntaje' => 4, 'patron' => 'Monto', 'patrones' => ['Monto', 'Acumulado Efectivo']],
+            ['codigo' => '5.4', 'nombre' => 'Operaciones por montos mayores o iguales a 7,500 USD en efectivo', 'puntaje' => 4, 'patron' => 'Monto', 'patrones' => ['Monto']],
         ],
+        'conteo_entidades' => 'alertas',
         'estatus_procedentes' => ['Reportado', 'Enviado', 'Dictaminado', 'Concluido'],
         'patrones_ignorados' => ['Personas Bloqueadas', 'Nuevo', 'Actividad vulnerable', 'Zona geografica', 'Zona geográfica', 'Monto Inusual'],
         'denominador_alertas' => 0.1,
@@ -186,7 +200,9 @@ return [
             'headers' => [
                 'no_siniestro', 'no_poliza', 'no_cliente', 'fecha_pago', 'monto_pagado',
                 'moneda', 'tipo_cambio', 'num_operaciones_salida', 'estado', 'producto',
-                'grupo_producto', 'canal',
+                'grupo_producto', 'canal', 'tipo_persona', 'edad', 'antiguedad_relacion_anios',
+                'antiguedad_empresa_anios', 'ocupacion_giro', 'categoria_pld', 'agente',
+                'pais_nacionalidad', 'estado_operacion',
             ],
             'required' => ['no_siniestro', 'no_poliza', 'monto_pagado'],
             'ejemplo' => [

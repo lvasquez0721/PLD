@@ -344,6 +344,8 @@ Route::prefix('ebr')->name('ebr.')->middleware(['auth', 'verified'])->group(func
     Route::put('/{ejercicio}/mitigantes', [EbrController::class, 'actualizarMitigantes'])->name('mitigantes');
     Route::put('/{ejercicio}/parametros', [EbrController::class, 'actualizarParametros'])->name('parametros.actualizar');
     Route::post('/{ejercicio}/importar/{tipo}', [EbrImportacionController::class, 'prevalidar'])->name('importar.prevalidar');
+    Route::post('/{ejercicio}/local/importar', [EbrImportacionController::class, 'importarLocal'])->name('importar.local');
+    Route::put('/{ejercicio}/fuente-datos', [EbrController::class, 'cambiarFuente'])->name('fuente-datos');
     Route::post('/{ejercicio}/importaciones/{importacion}/confirmar', [EbrImportacionController::class, 'confirmar'])->name('importar.confirmar');
     Route::get('/{ejercicio}/importaciones/{importacion}/errores', [EbrImportacionController::class, 'errores'])->name('importar.errores');
     Route::post('/{ejercicio}/calcular', [EbrController::class, 'calcular'])->name('calcular');

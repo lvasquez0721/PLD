@@ -19,6 +19,7 @@ interface Ejercicio {
     fecha_inicio: string;
     fecha_fin: string;
     estado: 'borrador' | 'calculado' | 'cerrado';
+    fuente_datos: 'insumos' | 'local';
     totales: {
         inherente?: number;
         residual?: number;
@@ -49,6 +50,7 @@ const form = useForm({
     anio: props.anioSugerido,
     fecha_inicio: `${props.anioSugerido}-01-01`,
     fecha_fin: `${props.anioSugerido}-12-31`,
+    fuente_datos: 'insumos' as 'insumos' | 'local',
     observaciones: '',
 });
 
@@ -217,6 +219,63 @@ function riesgoClase(nivel?: string) {
                         </button>
                     </div>
                 </div>
+                <div class="mt-4 grid gap-3 md:grid-cols-2">
+                    <label
+                        class="cursor-pointer rounded-xl border p-4 text-sm transition"
+                        :class="
+                            form.fuente_datos === 'insumos'
+                                ? 'border-emerald-500 bg-emerald-50/70 dark:border-emerald-500/60 dark:bg-emerald-500/10'
+                                : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:bg-neutral-900'
+                        "
+                    >
+                        <input
+                            v-model="form.fuente_datos"
+                            type="radio"
+                            value="insumos"
+                            class="mr-2"
+                        />
+                        <span
+                            class="font-semibold text-slate-800 dark:text-slate-100"
+                            >Cargar insumos (3 CSV)</span
+                        >
+                        <p
+                            class="mt-1 text-xs text-slate-500 dark:text-slate-400"
+                        >
+                            Se suben los archivos de clientes/pólizas,
+                            siniestros y alertas.
+                        </p>
+                    </label>
+                    <label
+                        class="cursor-pointer rounded-xl border p-4 text-sm transition"
+                        :class="
+                            form.fuente_datos === 'local'
+                                ? 'border-emerald-500 bg-emerald-50/70 dark:border-emerald-500/60 dark:bg-emerald-500/10'
+                                : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-neutral-800 dark:bg-neutral-950 dark:hover:bg-neutral-900'
+                        "
+                    >
+                        <input
+                            v-model="form.fuente_datos"
+                            type="radio"
+                            value="local"
+                            class="mr-2"
+                        />
+                        <span
+                            class="font-semibold text-slate-800 dark:text-slate-100"
+                            >Data local (solo siniestros)</span
+                        >
+                        <p
+                            class="mt-1 text-xs text-slate-500 dark:text-slate-400"
+                        >
+                            Clientes/pólizas y alertas se obtienen de la base
+                            local; solo se carga el CSV de siniestros.
+                        </p>
+                    </label>
+                </div>
+                <span
+                    v-if="form.errors.fuente_datos"
+                    class="mt-2 block text-xs text-red-600"
+                    >{{ form.errors.fuente_datos }}</span
+                >
             </form>
 
             <div
@@ -301,7 +360,12 @@ function riesgoClase(nivel?: string) {
                                         {{ e.alertas_count }} alertas
                                     </div>
                                     <div class="text-slate-400">
-                                        {{ e.importaciones_count }} carga(s)
+                                        {{
+                                            e.fuente_datos === 'local'
+                                                ? 'Base local'
+                                                : 'Insumos CSV'
+                                        }}
+                                        · {{ e.importaciones_count }} carga(s)
                                     </div>
                                 </td>
                                 <td class="px-4 py-4">

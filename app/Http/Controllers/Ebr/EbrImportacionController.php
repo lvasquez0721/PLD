@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Ebr;
 use App\Http\Controllers\Controller;
 use App\Models\Ebr\EbrEjercicio;
 use App\Models\Ebr\EbrImportacion;
+use App\Services\Ebr\DatosLocalesEbr;
 use App\Services\Ebr\ImportadorEbr;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
@@ -39,6 +40,13 @@ class EbrImportacionController extends Controller
 
         if ($ejercicio->estado === 'cerrado') {
             return back()->with('toast', ['type' => 'error', 'message' => 'El ejercicio está cerrado. Reábrelo para importar.']);
+        }
+
+        if (($ejercicio->fuente_datos ?? 'insumos') === 'local' && in_array($tipo, ['clientes', 'alertas'], true)) {
+            return back()->with('toast', [
+                'type' => 'error',
+                'message' => 'Este ejercicio usa la base local para clientes y alertas. Solo puedes importar el CSV de siniestros.',
+            ]);
         }
 
         $contentLength = (int) ($request->server('CONTENT_LENGTH') ?? 0);
@@ -98,6 +106,89 @@ class EbrImportacionController extends Controller
         ]);
     }
 
+    public function importarLocal(Request $request, EbrEjercicio $ejercicio, DatosLocalesEbr $datos, ImportadorEbr $importador)
+    {
+        $this->autorizarEdicion();
+
+        if ($ejercicio->estado === 'cerrado') {
+            return back()->with('toast', ['type' => 'error', 'message' => 'El ejercicio está cerrado. Reábrelo para importar datos locales.']);
+        }
+
+        if (($ejercicio->fuente_datos ?? 'insumos') !== 'local') {
+            return back()->with('toast', ['type' => 'error', 'message' => 'El ejercicio está configurado para cargar insumos CSV. Cambia la fuente de datos a base local.']);
+        }
+
+        $filasClientes = $datos->clientes($ejercicio);
+        if (count($filasClientes) === 0) {
+            return back()->with('toast', [
+                'type' => 'error',
+                'message' => 'No hay operaciones con FechaEmision dentro del periodo del ejercicio para importar desde la base local.',
+            ]);
+        }
+
+        $filasAlertas = $datos->alertas($ejercicio);
+
+        $clientes = $importador->importarLocal($ejercicio, 'clientes', $filasClientes, $request->user()?->id);
+
+        if ($clientes->estado !== 'importado') {
+            return redirect()->route('ebr.show', $ejercicio)->with([
+                'importacion_reciente' => [
+                    'id' => $clientes->id,
+                    'tipo' => $clientes->tipo,
+                    'origen' => $clientes->origen,
+                    'estado' => $clientes->estado,
+                    'total_filas' => $clientes->total_filas,
+                    'filas_validas' => $clientes->filas_validas,
+                    'filas_error' => $clientes->filas_error,
+                    'resumen' => $clientes->resumen,
+                    'nombre_archivo' => $clientes->nombre_archivo,
+                ],
+                'errores_importacion' => $clientes->errores ?? [],
+                'toast' => [
+                    'type' => 'error',
+                    'message' => 'No fue posible importar los clientes locales. Revisa los errores; no se modificaron las alertas.',
+                ],
+            ]);
+        }
+
+        $alertas = $importador->importarLocal($ejercicio, 'alertas', $filasAlertas, $request->user()?->id);
+
+        $ok = $clientes->estado === 'importado' && $alertas->estado === 'importado';
+
+        return redirect()->route('ebr.show', $ejercicio)->with([
+            'importacion_reciente' => [
+                'id' => $clientes->id,
+                'tipo' => $clientes->tipo,
+                'origen' => $clientes->origen,
+                'estado' => $clientes->estado,
+                'total_filas' => $clientes->total_filas,
+                'filas_validas' => $clientes->filas_validas,
+                'filas_error' => $clientes->filas_error,
+                'resumen' => $clientes->resumen,
+                'nombre_archivo' => $clientes->nombre_archivo,
+            ],
+            'errores_importacion' => array_merge($clientes->errores ?? [], $alertas->errores ?? []),
+            'resumen_local' => [
+                'clientes' => [
+                    'filas_validas' => $clientes->filas_validas,
+                    'filas_error' => $clientes->filas_error,
+                    'resumen' => $clientes->resumen,
+                ],
+                'alertas' => [
+                    'filas_validas' => $alertas->filas_validas,
+                    'filas_error' => $alertas->filas_error,
+                    'resumen' => $alertas->resumen,
+                ],
+            ],
+            'toast' => [
+                'type' => $ok ? 'success' : 'error',
+                'message' => $ok
+                    ? "Datos locales importados: {$clientes->filas_validas} operación(es) y {$alertas->filas_validas} alerta(s). Ya puedes calcular el EBR."
+                    : 'No fue posible importar todos los datos locales. Revisa los errores.',
+            ],
+        ]);
+    }
+
     public function confirmar(EbrEjercicio $ejercicio, EbrImportacion $importacion, ImportadorEbr $importador)
     {
         $this->autorizarEdicion();
@@ -106,6 +197,13 @@ class EbrImportacionController extends Controller
 
         if ($ejercicio->estado === 'cerrado') {
             return back()->with('toast', ['type' => 'error', 'message' => 'El ejercicio está cerrado. Reábrelo para importar.']);
+        }
+
+        if (($ejercicio->fuente_datos ?? 'insumos') === 'local' && in_array($importacion->tipo, ['clientes', 'alertas'], true)) {
+            return back()->with('toast', [
+                'type' => 'error',
+                'message' => 'Este ejercicio usa la base local para clientes y alertas. Solo puedes confirmar importaciones de siniestros.',
+            ]);
         }
 
         try {
