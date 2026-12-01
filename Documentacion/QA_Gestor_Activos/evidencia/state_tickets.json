@@ -1,0 +1,9 @@
+{
+  "t1_after_notify": "liberado",
+  "confirm_url": "https://activos.tlalocseguros.com/confirmacion/28?expires=1796226633&signature=078e9fcfac1627776aac2e60512aadd27f9b374dc017b7c33f5f39a6bfebb9ad",
+  "t1_final": "cerrado",
+  "ticket_reject": 61,
+  "t2_after_reject": "devuelto",
+  "t2_final": "cancelado",
+  "ok": true
+}
